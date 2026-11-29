@@ -5,6 +5,7 @@ from pathlib import Path
 # The isolated observers run on overseas VPS hosts.  Keep their ECH bootstrap
 # independent from the client subscription and its region-specific DNS policy.
 OBSERVER_ECH_DOH='https://1.1.1.1/dns-query'
+UDP_DNS_PROFILES = {'native': ('127.0.0.53',), 'public': ('1.1.1.1', '8.8.8.8')}
 
 def outbound(n):
     out={'type':n['type'],'tag':'proxy','server':n['server'],'server_port':n['port']}
@@ -109,17 +110,18 @@ def https(port):
         data=dict(line.split('=',1) for line in response.read(32768).decode().splitlines() if '=' in line)
         return str(ipaddress.ip_address(data['ip']))
 
-def udp_dns(port):
+def udp_dns(port, target='127.0.0.53'):
     stream,relay=socks(port,'0.0.0.0',0,True)
     with stream,socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
         udp.settimeout(10);ident=secrets.randbelow(65536)
         query=struct.pack('!6H',ident,0x100,1,0,0,0)+b'\x07example\x03com\x00\x00\x01\x00\x01'
         # The native stub supports servers whose intentional DNS guard blocks public port 53.
-        udp.sendto(b'\x00\x00\x00\x01'+socket.inet_aton('127.0.0.53')+struct.pack('!H',53)+query,relay)
+        destination=socket.inet_aton(target)+struct.pack('!H',53)
+        udp.sendto(b'\x00\x00\x00\x01'+destination+query,relay)
         data,_=udp.recvfrom(4096)
-        if data[:4]!=b'\x00\x00\x00\x01':raise OSError('UDP SOCKS reply')
+        if len(data)<22 or data[:10]!=b'\x00\x00\x00\x01'+destination:raise OSError('UDP SOCKS reply')
         got,flags,_,answers,_,_=struct.unpack('!6H',data[10:22])
-        if got!=ident or flags&15 or not answers:raise OSError('UDP DNS reply')
+        if got!=ident or not flags&0x8000 or flags&15 or not answers:raise OSError('UDP DNS reply')
         return True
 
 _PORT_LOCK = threading.Lock()
@@ -185,8 +187,9 @@ def error_info(error):
 
 def elapsed(start):return round((time.monotonic()-start)*1000,2)
 
-def run_attempts(port,case,https_check=https,udp_check=udp_dns):
+def run_attempts(port,case,https_check=https,udp_check=None):
     result={'name':case['name'],'attempts':[]}
+    targets=UDP_DNS_PROFILES[case.get('udp_dns_profile','native')]
     start=time.monotonic()
     for number in range(1,3):
         attempt={'number':number,'https_ok':False,'exit_ok':False,'udp_ok':False,'errors':{}}
@@ -199,10 +202,19 @@ def run_attempts(port,case,https_check=https,udp_check=udp_dns):
         attempt['https_ms']=elapsed(tick)
         # Check UDP independently, so HTTPS failure cannot hide its actual state.
         tick=time.monotonic()
-        try:
-            attempt['udp_ok']=udp_check(port) is True
-            if not attempt['udp_ok']:attempt['errors']['udp']={'type':'NegativeResult'}
-        except Exception as error:attempt['errors']['udp']=error_info(error)
+        checks=[]
+        for target in targets:
+            try:
+                ok=(udp_check(port) if udp_check else udp_dns(port,target)) is True
+                error=None if ok else {'type':'NegativeResult'}
+            except Exception as exc:
+                ok=False
+                error=error_info(exc)
+            checks.append({'target':target,'ok':ok,**({'error':error} if error else {})})
+        attempt['udp_dns']=checks
+        attempt['udp_ok']=all(row['ok'] for row in checks)
+        if not attempt['udp_ok']:
+            attempt['errors']['udp']=next(row['error'] for row in checks if not row['ok'])
         attempt['udp_ms']=elapsed(tick)
         attempt['passed']=all(attempt[k] for k in ('https_ok','exit_ok','udp_ok'))
         result['attempts'].append(attempt)
@@ -214,7 +226,7 @@ def run_attempts(port,case,https_check=https,udp_check=udp_dns):
     result['status']='passed' if result['first_attempt_ok'] else 'passed_after_retry' if result['passed'] else 'failed'
     return result
 
-def check_case(case,binary='/root/agsbx/sing-box',https_check=https,udp_check=udp_dns):
+def check_case(case,binary='/root/agsbx/sing-box',https_check=https,udp_check=None):
     start=time.monotonic()
     try:
         with client_session(case,binary) as port:

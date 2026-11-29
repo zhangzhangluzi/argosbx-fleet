@@ -21,7 +21,7 @@ from fleet import WORKSPACE, STATE, read, active_config
 
 WORK = Path(__file__).resolve().parent
 PLAN = STATE/'server-plan.json'
-VALIDATION_VERSION = 6
+VALIDATION_VERSION = 7
 
 
 from storage import save, lock
@@ -98,17 +98,64 @@ def native_preflight(config):
     with ThreadPoolExecutor(max_workers=min(4,max(1,len(configured)))) as pool:list(pool.map(check,configured))
 
 
+def verify_protected_sources(config):
+    for name, expected in config['subscription'].get('protected_sources', {}).items():
+        live = get(config, 'sub', name)
+        if live is None or digest(live) != expected:
+            raise ValueError('受保护订阅源缺失或摘要已改变：' + name)
+
+
+def check_collection_sources(config, candidate, live):
+    proposed = candidate['subscriptions']
+    protected = config['subscription'].get('protected_sources', {})
+    if live is None and not protected:
+        return
+    existing = live.get('subscriptions') if live else None
+    if (not isinstance(existing, list) or any(not isinstance(name, str) for name in existing)
+            or len(set(existing)) != len(existing)):
+        raise ValueError('线上 all 的来源记录缺失或格式异常')
+    if set(existing) - set(proposed):
+        raise ValueError('发布会丢失线上 all 来源，请先核对私有清单')
+    if protected and (set(existing) != set(proposed) or not protected.keys() <= set(existing)):
+        raise ValueError('线上 all 的受保护发布成员与清单不一致')
+
+
+def preserve_profile_objects(config, payload, live):
+    # These production renderers can contain scoped repairs absent from the
+    # generated template. A reference-only adoption reuses them verbatim.
+    payload['collections'][0] = live
+    for key, kind, start in (('subscriptions', 'sub', 0), ('collections', 'collection', 1), ('files', 'file', 0)):
+        for index in range(start, len(payload[key])):
+            original = get(config, kind, payload[key][index]['name'])
+            if original is None:
+                raise ValueError('受保护发布的线上策略对象缺失')
+            payload[key][index] = original
+
+
 def prepare(config,owner=None):
     if JOURNAL.exists() or STAGING.exists():raise ValueError('有未完成发布事务，请先执行 recover')
+    subscription = config['subscription']
+    protected = subscription.get('protected_sources', {})
+    declared = [s['subscription']['name'] for s in active_config(config)['servers']]
+    declared.extend((subscription.get('external_aggregate') or {}).get('sources', []))
+    declared.extend(protected)
+    live_all = get(config, 'collection', 'all')
+    check_collection_sources(config, {'subscriptions': declared}, live_all)
+    verify_protected_sources(config)
+    payload=generate(config)
+    check_collection_sources(config, payload['collections'][0], live_all)
+    if protected:
+        preserve_profile_objects(config, payload, live_all)
     native_preflight(config)
     snapshot = ad_rules.load(config)
     if snapshot:
         ad_rules.verify_asset(config, snapshot)
-    payload=generate(config)
     items=[]
     for key,kind in [('subscriptions','sub'),('collections','collection'),('files','file')]:
         for candidate in payload[key]:
             before=get(config,kind,candidate['name'])
+            if protected and before != candidate:
+                raise ValueError('读取计划时受保护策略对象已改变')
             after=copy.deepcopy(before or {}); after.update(candidate)
             items.append({'kind':kind,'name':candidate['name'],'before':before,'after':after})
     plan={'validation_version':VALIDATION_VERSION,'inventory_sha256':digest(config),'servers':len(config['servers']),'items':items}
@@ -123,6 +170,17 @@ def prepare(config,owner=None):
 def stage(config, payload,owner=None):
     import secrets
     import yaml
+    protected = config['subscription'].get('protected_sources', {})
+    if protected:
+        check_collection_sources(config, payload['collections'][0], get(config, 'collection', 'all'))
+        verify_protected_sources(config)
+    protected_nodes = set()
+    for name in protected:
+        raw = request(config, '/download/'+name+'?target=ClashMeta&noCache=true', raw=True)
+        names = [node['name'] for node in yaml.safe_load(raw)['proxies']]
+        if not names or len(set(names)) != len(names) or protected_nodes.intersection(names):
+            raise ValueError('受保护订阅源的原生节点缺失或重名')
+        protected_nodes.update(names)
     journal=publication.begin(STAGING,config,digest,owner=owner)
     prefix='server-check-'+secrets.token_hex(5)
     created=journal['temporary']
@@ -137,7 +195,7 @@ def stage(config, payload,owner=None):
     alias=lambda name:aliases[name] if name in aliases else name
     try:
         required_refs=set(payload['collections'][0]['subscriptions'])-set(aliases)
-        if required_refs != external_names:
+        if required_refs != external_names | protected.keys():
             raise ValueError('汇总配置引用了未登记的外部订阅源')
         if external_names:
             existing_names=set(publication.temporary_names(config,'sub',request))
@@ -179,6 +237,12 @@ def stage(config, payload,owner=None):
             save(STATE/('validated-'+source['name']+'.json'),value)
             rendered[source['name']]=digest(value)
             names=[n['name'] for n in value['proxies']]
+            if protected:
+                if not protected_nodes <= set(names):
+                    raise ValueError('临时统一配置缺少受保护节点')
+                live_raw = (stash_file(config,'stash','Stash/3.6.0') if source['name']=='stash'
+                            else request(config,'/api/file/clash',raw=True))
+                check_equivalent_profile(value,yaml.safe_load(live_raw),'受保护统一配置')
             if source['name']=='clash' and external_names:
                 for native_source in payload['subscriptions']:
                     native_raw=request(config,'/download/'+aliases[native_source['name']]+'?target=ClashMeta',raw=True,user_agent='FlClash/0.8.99')
@@ -206,6 +270,9 @@ def stage(config, payload,owner=None):
         if external_names:
             if not native_names_all<=set(sr_names) or any(name.startswith('CF入口-') for name in sr_names):
                 raise ValueError('Shadowrocket 自建节点分组不一致')
+        elif protected:
+            if sr != request(config,'/api/file/shadowrocket-config',raw=True):
+                raise ValueError('Shadowrocket 现行策略发生变化')
         elif set(sr_names)!=set(expected):raise ValueError('Shadowrocket 分组与实际节点不一致')
         rendered['shadowrocket-config']=digest(sr)
         if external_names:save(STATE/'validated-shadowrocket-config.json',{'content':sr})
@@ -230,6 +297,12 @@ def stage(config, payload,owner=None):
                     unified_external.check_dynamic_profile(value,expected,native)
                 else:check_equivalent_profile(value,expected,key)
                 rendered[key]=digest(value)
+        if protected:
+            staged_uri = request(config, '/download/collection/'+prefix+'?target=URI', raw=True)
+            live_uri = request(config, '/download/collection/all?target=URI', raw=True)
+            if staged_uri != live_uri:
+                raise ValueError('临时统一 URI 导出与线上不一致')
+            rendered['protected-uri'] = digest(live_uri)
         for country in payload['collections'][1:]:
             col=copy.deepcopy(country);col['name']=prefix+'-'+country['name']
             for op in col['process']:
@@ -248,12 +321,17 @@ def stage(config, payload,owner=None):
                 value=yaml.safe_load(raw)
                 full=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
                 expected=stash_expected_profile(full,key=='download-stash-modern') if target=='Stash' else full
-                expected=subset_profile(expected,[n for n in expected['proxies'] if n['name'] in native_names] if native_names is not None
-                                        else [n for n in expected['proxies'] if any(n['name'].startswith(p+'-T-') or n['name'].startswith(p+'-U-') for p in prefixes)])
+                if protected:
+                    live_raw=request(config,'/download/collection/'+country['name']+'?target='+target,raw=True,user_agent=ua)
+                    expected=yaml.safe_load(live_raw)
+                else:
+                    expected=subset_profile(expected,[n for n in expected['proxies'] if n['name'] in native_names] if native_names is not None
+                                            else [n for n in expected['proxies'] if any(n['name'].startswith(p+'-T-') or n['name'].startswith(p+'-U-') for p in prefixes)])
                 check_equivalent_profile(value,expected,country['name']+'/'+key)
                 rendered['country-profile:'+country['name']+':'+key]=digest(value)
             uri=request(config,'/download/collection/'+col['name']+'?target=URI',raw=True)
             rendered[country['name']]=digest(uri)
+        verify_protected_sources(config)
     finally:
         publication.recover(STAGING,config,get,request,digest,owner=owner)
     return rendered
@@ -376,6 +454,10 @@ def read_public(url,user_agent,timeout=45):
 
 def verify_published(config,plan):
     import yaml
+    verify_protected_sources(config)
+    protected_uri = plan['rendered_sha256'].get('protected-uri')
+    if protected_uri and digest(request(config,'/download/collection/all?target=URI',raw=True)) != protected_uri:
+        raise ValueError('线上统一 URI 导出改变')
     external=bool(config['subscription'].get('external_aggregate'))
     native_names=json.loads(plan['rendered_sha256']['external-native-names']) if external else []
     if external:import unified_external
@@ -441,12 +523,18 @@ def verify_published(config,plan):
         value=yaml.safe_load(raw)
         if external:compare_dynamic(value,direct)
         else:check_equivalent_profile(value,direct,'原统一 Stash 订阅 '+ua)
+    verify_protected_sources(config)
 
 
 def publish(config,defer_commit=False,owner=None):
     plan=json.loads(PLAN.read_text())
     if plan.get('validation_version')!=VALIDATION_VERSION:raise ValueError('验收规则已更新，请重新 plan')
     if plan['inventory_sha256']!=digest(config):raise ValueError('资料已改变，请重新 plan')
+    expected_all = next((x for x in plan['items'] if x['kind']=='collection' and x['name']=='all'),None)
+    if expected_all is None:
+        raise ValueError('发布计划缺少 all 集合')
+    check_collection_sources(config, expected_all['after'], get(config, 'collection', 'all'))
+    verify_protected_sources(config)
     native_preflight(config)
     snapshot = ad_rules.load(config)
     if plan.get('ad_rules_sha256') != (digest(snapshot) if snapshot else None):
@@ -577,7 +665,7 @@ def main():
             elif args.command=='plan':result=summarize(prepare(config))
             elif args.command=='publish':result=publish(config)
             else:result=[publication.recover(p,config,get,request,digest) for p in [JOURNAL,STAGING]]
-        if args.command=='publish':
+        if args.command=='publish' and not config['subscription'].get('protected_sources'):
             result['独立规则同步']=sync_standard_rules(config)
             result['国家订阅路由']=sync_retired_countries(config)
             if result['独立规则同步']['status']=='failed' or result['国家订阅路由']['status'].startswith('failed'):

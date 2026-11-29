@@ -52,6 +52,8 @@ python3 servers.py publish
 ## 发布与恢复
 `servers.py plan` 创建随机命名的临时 Sub-Store 对象，使用原生转换器校验 Clash、Stash 和 Shadowrocket 分组，随后删除。`publish` 检查输入和每个线上对象未被修改，记录写前日志后更新并回读原统一地址。它是可恢复的多对象发布，不是 Sub-Store 数据库级原子事务。
 
+已有独立维护的真实来源可在 0600 清单的 `subscription.protected_sources` 中登记为 `{源名称: 对象 SHA-256}`。摘要由新版发布器的 `servers.digest()` 对同一后端 `get(config, 'sub', name)` 的原生 API 对象计算，清单只保存引用。接管时保留现有来源顺序和处理器。先验证临时对象的三个客户端导出、国家入口和全部受保护节点，再核对原集合和摘要。线上来源缺失、存在未登记成员或对象漂移时停止。改变成员或策略需先核对线上差异并作为单独的发布迁移处理。
+
 Sub-Store 的 `/download/collection/all` 和单服务器导出按客户端返回完整配置。FlClash 使用 Clash 模板，Stash 使用包含分组、分流、DNS 和去广告的 Stash 模板。可用 `target=Stash` 指定格式，URL 路径中的目标优先于查询参数和 User-Agent。原统一订阅 `all` 的通用下载和 `/api/file/stash` 对所有 Stash 版本交付同一份完整配置，包含 XHTTP 和 VLESS Encryption。Stash 3.4/3.5 无法使用 XHTTP。单机和独立七地区订阅继续按版本使用兼容集合，分组随实际节点重建。Stash 文件响应保留 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`。[Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)
 
 发布前后同时校验文件与通用下载，检查原统一订阅的新旧 Stash 完整输出、单机兼容集合和 FlClash 输出。发布验收检查服务端交付的配置。
@@ -61,6 +63,9 @@ Stash 的完整聚合配置首行包含 `#SUBSCRIBED`，统一订阅与七国合
 进程或网络中断后运行 `servers.py recover`，按线上内容恢复本次写入并清理临时对象。恢复前先核对所有待恢复对象，遇到第三方修改保留日志并拒绝开始覆盖。临时对象按资源清单核对存在性，已删除、未创建或删除响应丢失均可重复恢复，清理进度逐项落盘。日志0600、原子替换并 fsync；成功后删除，不长期累计备份。不要绕过工具在发布期间编辑同一 Sub-Store 对象。
 
 定时订阅源导出遇到其他维护事务占锁时，最多等待 30 秒后取得锁再执行；等待超时、配置漂移或实际导出错误仍会报告失败。计划、应用等其他操作保持原有的即时锁冲突保护。
+订阅健康检查可以附加到既有 `argosbx-source.service`。将维护包的 `argosbx-subscription-health.service` 安装到 systemd，并把 `argosbx-source-subscription-health.conf` 作为出源服务的 drop-in。`/etc/argosbx-fleet/subscription-health.json` 由 root 独享，包含既有 FlClash `url`、`observer`（`jp`／`us`）和 `minimum_by_prefix` 节点数下限。读取由 systemd 以独立凭据交付。日美检查公网，美国额外将原 HTTPS 域名与端口固定解析到本机 Caddy。每 30 分钟最多执行一次，每次记录 TCP、TLS、首包、完整配置校验与观测时间。
+
+跨机代理验收默认通过现役远端 loopback DNS `127.0.0.53` 测实际 UDP。对允许公网 DNS 的服务，验收用 `udp_dns_profile: public`，分别要求 `1.1.1.1:53` 和 `8.8.8.8:53` 返回匹配的 SOCKS UDP DNS 应答。记录两个目的端点及各自结果，独立于 HTTPS 和出口匹配。
 服务器端未完成的协议事务由 `fleetctl.py protocol-recover --server jp` 恢复；已尝试重启过的服务在恢复时也会重启，未重启过的事务不会触发服务重启。恢复命令也默认拒绝重启，只有明确指定 `--allow-restart` 才会恢复已重启的服务；恢复前统一核对原生文件、登记状态和订阅源，存在外部修改时整次停止。恢复同时还原源文件和读取权限，清除过期计划；未恢复事务会阻止定时导出和发布。
 ## 域名迁移
 CF Token 通过本机 0600 文件引用，不写进 Git 或子进程参数。权限为 Zone Read、DNS Edit、Account Cloudflare Tunnel Edit，限制到目标 zone/account；R2/S3 Token 不可替代。`Cloudflare.zones()` 支持分页读取授权范围内的域名。

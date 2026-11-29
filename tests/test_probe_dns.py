@@ -1,12 +1,26 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import probe
 
 
 class ProbeDnsTest(unittest.TestCase):
+    def test_public_profile_requires_both_targets_and_native_remains_default(self):
+        case = {'name': 'fixture', 'expected_ips': ['192.0.2.1']}
+        with patch.object(probe, 'udp_dns', return_value=True) as dns:
+            result = probe.run_attempts(1234, case, https_check=lambda _: '192.0.2.1')
+            self.assertTrue(result['passed'])
+            dns.assert_called_once_with(1234, '127.0.0.53')
+        with patch.object(probe, 'udp_dns', side_effect=(True, TimeoutError(), True, True)):
+            result = probe.run_attempts(1234, {**case, 'udp_dns_profile': 'public'},
+                                        https_check=lambda _: '192.0.2.1')
+        self.assertTrue(result['retry_recovered'])
+        self.assertEqual([(r['target'], r['ok']) for r in result['attempts'][0]['udp_dns']],
+                         [('1.1.1.1', True), ('8.8.8.8', False)])
+
     def test_hostname_probe_uses_observer_dns_without_changing_proxy_identity(self):
         node={'type':'anytls','server':'jp4.example.test','port':443,
               'password':'fixture-only','sni':'jp.example.test'}

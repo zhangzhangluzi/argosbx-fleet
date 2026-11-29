@@ -6,6 +6,32 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import agent,fleetctl,servers
 import test_stash_download
 
+
+class ProtectedSourceTests(unittest.TestCase):
+    def test_never_replace_an_existing_undeclared_source(self):
+        with self.assertRaisesRegex(ValueError, '丢失'):
+            servers.check_collection_sources({'subscription': {}}, {'subscriptions': ['jp', 'us']},
+                                             {'subscriptions': ['jp', 'us', 'tokyo']})
+
+    def test_protected_membership_requires_a_complete_live_baseline(self):
+        config = {'subscription': {'protected_sources': {'tokyo': '0'*64}}}
+        full = {'subscriptions': ['jp', 'us', 'tokyo']}
+        servers.check_collection_sources(config, full, full)
+        for invalid in (None, {'subscriptions': ['jp', 'us']}, {'subscriptions': ['jp', 'us', 'tokyo', 'extra']}):
+            with self.subTest(live=invalid), self.assertRaises(ValueError):
+                servers.check_collection_sources(config, full, invalid)
+
+    def test_missing_or_modified_reference_fails_without_exposing_content(self):
+        obj = {'name': 'tokyo', 'source': 'local', 'content': 'fixture'}
+        config = {'subscription': {'protected_sources': {'tokyo': servers.digest(obj)}}}
+        with patch.object(servers, 'get', return_value=obj):
+            servers.verify_protected_sources(config)
+        for invalid in (None, {**obj, 'content': 'fixture-private-value'}):
+            with patch.object(servers, 'get', return_value=invalid), self.assertRaises(ValueError) as ctx:
+                servers.verify_protected_sources(config)
+            self.assertNotIn('fixture-private-value', str(ctx.exception))
+
+
 class CompleteProfileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

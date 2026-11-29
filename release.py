@@ -19,6 +19,8 @@ FILES += ['bestcf-chain.js','bestcf-shadowrocket.js','bestcf-pages-sub.js','best
           'bestcf_pages.py','bestcf_refresh.py','systemd/argosbx-bestcf-refresh.service',
           'systemd/argosbx-bestcf-refresh.timer']
 FILES += ['unified_external.py','unified-shadowrocket.js','unified-shadowrocket-profile.js']
+FILES += ['subscription_health.py','systemd/argosbx-subscription-health.service',
+          'systemd/argosbx-source-subscription-health.conf']
 
 def package(destination):
     manifest=json.loads((ROOT/'versions.json').read_text());files=FILES+[str(p.relative_to(ROOT)) for p in sorted((ROOT/'templates').glob('*'))]

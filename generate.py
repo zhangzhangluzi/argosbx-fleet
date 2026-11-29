@@ -111,6 +111,7 @@ if inventory['subscription'].get('external_aggregate'):
     import unified_external
     payload=unified_external.apply(payload,inventory['subscription']['external_aggregate'],
                                    interval=inventory.get('health',{}).get('interval',1800))
+payload['collections'][0]['subscriptions'].extend(inventory['subscription'].get('protected_sources', {}))
 from fleet import STATE
 p=STATE/'substore-payload.json';save(p,payload)
 print(json.dumps({'subscriptions':len(subscriptions),'collections':len(payload['collections']),'files':len(files),'groups_per_yaml':len(countries)+6,'visible_groups_per_yaml':len(countries)+4}))

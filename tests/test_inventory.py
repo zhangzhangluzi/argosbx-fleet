@@ -135,16 +135,18 @@ class InventoryTests(unittest.TestCase):
 
     def test_publish_rolls_back_unknown_patch_result(self):
         old={'name':'clash','content':'before'};new={'name':'clash','content':'after'}
-        plan={'validation_version':manager.VALIDATION_VERSION,'inventory_sha256':manager.digest(self.config),'items':[{'kind':'file','name':'clash','before':old,'after':new}]}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(manager,'PLAN',Path(tmp)/'plan.json'),patch.object(manager,'JOURNAL',Path(tmp)/'journal.json'),patch.object(manager,'get',side_effect=[old,old,new,old]),patch.object(manager,'request',side_effect=[TimeoutError(),None]) as request:
+        collection={'subscriptions':[s['subscription']['name'] for s in self.config['servers']]}
+        plan={'validation_version':manager.VALIDATION_VERSION,'inventory_sha256':manager.digest(self.config),'items':[{'kind':'collection','name':'all','before':collection,'after':collection},{'kind':'file','name':'clash','before':old,'after':new}]}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(manager,'PLAN',Path(tmp)/'plan.json'),patch.object(manager,'JOURNAL',Path(tmp)/'journal.json'),patch.object(manager,'get',side_effect=[collection,collection,old,old,new,old]),patch.object(manager,'request',side_effect=[TimeoutError(),None]) as request:
             manager.PLAN.write_text(json.dumps(plan))
             with self.assertRaises(TimeoutError):manager.publish(self.config)
             self.assertEqual(request.call_args_list[-1].args[2],old)
 
     def test_rollback_does_not_overwrite_concurrent_change(self):
         old={'name':'clash','content':'before'};new={'name':'clash','content':'after'}
-        plan={'validation_version':manager.VALIDATION_VERSION,'inventory_sha256':manager.digest(self.config),'items':[{'kind':'file','name':'clash','before':old,'after':new}]}
-        with tempfile.TemporaryDirectory() as tmp,patch.object(manager,'PLAN',Path(tmp)/'plan.json'),patch.object(manager,'JOURNAL',Path(tmp)/'journal.json'),patch.object(manager,'get',side_effect=[old,old,{'name':'clash','content':'other'}]),patch.object(manager,'request',side_effect=TimeoutError()) as request:
+        collection={'subscriptions':[s['subscription']['name'] for s in self.config['servers']]}
+        plan={'validation_version':manager.VALIDATION_VERSION,'inventory_sha256':manager.digest(self.config),'items':[{'kind':'collection','name':'all','before':collection,'after':collection},{'kind':'file','name':'clash','before':old,'after':new}]}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(manager,'PLAN',Path(tmp)/'plan.json'),patch.object(manager,'JOURNAL',Path(tmp)/'journal.json'),patch.object(manager,'get',side_effect=[collection,collection,old,old,{'name':'clash','content':'other'}]),patch.object(manager,'request',side_effect=TimeoutError()) as request:
             manager.PLAN.write_text(json.dumps(plan))
             with self.assertRaises(RuntimeError):manager.publish(self.config)
             self.assertEqual(request.call_count,1)

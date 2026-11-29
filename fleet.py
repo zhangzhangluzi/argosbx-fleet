@@ -89,10 +89,18 @@ def validate(data):
             if not onboarding['certificate_host'].endswith('.'+onboarding['zone']):raise ValueError('证书域名不在所选 zone 下')
     for key in ('backend_url', 'public_url'):
         url(data['subscription'][key], key)
+    protected = data['subscription'].get('protected_sources', {})
+    if not isinstance(protected, dict):
+        raise ValueError('subscription.protected_sources 需要源名称和对象摘要')
+    for name, sha256 in protected.items():
+        check(name, r'[a-zA-Z0-9_-]{1,64}', 'subscription.protected_sources name')
+        check(sha256, r'[0-9a-f]{64}', 'subscription.protected_sources SHA256')
+    if sources.intersection(protected):
+        raise ValueError('受保护订阅源不能同时由服务器清单生成')
     if 'external_aggregate' in data['subscription']:
         from unified_external import validate as validate_external
         external=validate_external(data['subscription']['external_aggregate'])
-        if sources.intersection(external['sources']):
+        if (sources | protected.keys()).intersection(external['sources']):
             raise ValueError('外部订阅源与自建服务器订阅源重名')
     backend_relay=data['subscription'].get('backend_relay')
     if backend_relay is not None:

@@ -70,7 +70,7 @@ for fmt in ('clash','stash'):
         # tests select groups every 600 seconds, ignoring the configured cadence.
         script=script.replace("for(const g of config['proxy-groups'])if(!g.proxies.length)", "for(const g of config['proxy-groups'])if(g.type==='select')g.interval=-1;\n for(const g of config['proxy-groups'])if(!g.proxies.length)")
         script=stash_compat+'\n'+script.replace('const proxies=', 'const converted=',1).replace(' const config=',' const proxies=stashCompatibleProxies(converted,input.$options?._req);\n input.$options ??= {};\n input.$options._res ??= {};\n input.$options._res.headers=stashResponseHeaders(input.$options._res.headers);\n const config=',1)
-        script=stash_refresh.template(script, fmt, inventory['subscription']['public_url'])
+        script=stash_refresh.template(stash_refresh.unified_file(script), fmt, inventory['subscription']['public_url'])
     files.append({'name':fmt,'displayName':'ArgoSBX · '+fmt,'type':'mihomoConfig','sourceType':'collection','sourceName':'all','process':[{'type':'Script Operator','args':{'mode':'script','content':script}}]})
 # Shadowrocket configuration keeps the accepted DNS, Play and Telegram rules.
 sr=harden_shadowrocket((root/'templates'/'base-shadowrocket.conf').read_text(),hosts=node_hosts,tailscale=inventory.get('tailscale'),ads_url=inventory['subscription']['backend_url'].rstrip('/')+'/api/file/shadowrocket-ads')
@@ -104,7 +104,8 @@ payload={'subscriptions':subscriptions,'collections':[{'name':'all','displayName
 payload['collections'] += [{'name':'shadowrocket-'+code.lower(),'displayName':'ArgoSBX · '+label,'subscriptions':[s['subscription']['name'] for s in specs.values() if s['country']==code],'process':[]} for code,label in countries.items()]
 export_processor={'type':'Response Transformer','customName':'FlClash / Stash 完整配置导出','args':{'mode':'script','content':(root/'flclash-response-transformer.js').read_text().replace('CF_HOSTS',json.dumps(list(dict.fromkeys([s['domains']['cf'] for s in specs.values() if s['domains']['cf']]+[p['sni'] for s in specs.values() for i,p in s.get('protocols',{}).items() if protocol_type(i,p) in ('cf','xhttp') and p['enabled']])))).replace('PROFILE_TITLES',json.dumps({'all':'ArgoSBX '+'-'.join(countries),**{'shadowrocket-'+code.lower():'ArgoSBX '+code for code in countries},**{s['subscription']['name']:'ArgoSBX '+s['name'] for s in specs.values()}},ensure_ascii=False)),'arguments':{'profile':'clash','stash_profile':'stash'}}}
 export_processor['args']['content']=stash_compat+'\n'+export_processor['args']['content']
-for item in payload['subscriptions']+payload['collections']:
+payload['collections'][0]['process'].append(stash_refresh.unified_export(export_processor, 'all'))
+for item in payload['subscriptions']+payload['collections'][1:]:
     item['process'].append(export_processor)
 if inventory['subscription'].get('external_aggregate'):
     import unified_external

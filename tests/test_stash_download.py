@@ -16,8 +16,9 @@ class StashDownloadTests(unittest.TestCase):
         cls.nodes=[{'name':'JP-U-v4-Hysteria2','type':'hysteria2','password':'fixture','sni':'tls.example.com'},
                    {'name':'JP-T-CF-VLESS-XHTTP-TLS','type':'vless','network':'xhttp','tls':True,'server':'edge-jp.example.com','servername':'edge-jp.example.com','encryption':'fixture-public','xhttp-opts':{'path':'/test','mode':'packet-up','reuse-settings':{'max-concurrency':'8-16'}}}]
 
-    def render(self,request,nodes=None,files=None):
-        op=self.payload['collections'][0]['process'][0]['args']
+    def render(self,request,nodes=None,files=None,collection='all'):
+        col=next(c for c in self.payload['collections'] if c['name']==collection)
+        op=col['process'][0]['args']
         script='''
 const ProxyUtils={yaml:{safeLoad:body=>JSON.parse(body.replace(/^#SUBSCRIBED [^\\n]*\\n/,'')),safeDump:JSON.stringify},
  parse:body=>JSON.parse(body).proxies,
@@ -32,10 +33,10 @@ async function produceArtifact({file,content,$options}) {
 }
 SCRIPT
 (async()=>{try {
- const result=await transformFunction({body:JSON.stringify({proxies:NODES}),headers:{'Content-Length':'1',Vary:'Origin'}},{source:{_collection:{name:'all'}}});
+ const result=await transformFunction({body:JSON.stringify({proxies:NODES}),headers:{'Content-Length':'1',Vary:'Origin'}},{source:{_collection:{name:COLLECTION}}});
  console.log(JSON.stringify({result,usedProfile}));
 }catch(error){console.log(JSON.stringify({error:error.message}));}})();
-'''.replace('FILES',json.dumps(self.payload['files'] if files is None else files)).replace('REQUEST',json.dumps(request)).replace('ARGS',json.dumps(op['arguments'])).replace('\nSCRIPT\n','\n'+op['content']+'\n').replace('NODES',json.dumps(self.nodes if nodes is None else nodes))
+'''.replace('FILES',json.dumps(self.payload['files'] if files is None else files)).replace('REQUEST',json.dumps(request)).replace('ARGS',json.dumps(op['arguments'])).replace('COLLECTION',json.dumps(collection)).replace('\nSCRIPT\n','\n'+op['content']+'\n').replace('NODES',json.dumps(self.nodes if nodes is None else nodes))
         return json.loads(subprocess.check_output(['node','-e',script],text=True))
 
     def check(self,result,count):
@@ -49,13 +50,17 @@ SCRIPT
 
     def test_stash_user_agent_receives_full_native_profile(self):
         r=self.render({'headers':{'User-Agent':'Stash/3.4.0 CFNetwork/1'}})
-        v=self.check(r,1);self.assertEqual(r['usedProfile'],'stash')
+        v=self.check(r,2);self.assertEqual(r['usedProfile'],'stash')
         self.assertEqual(v['proxies'][0]['auth'],'fixture');self.assertNotIn('password',v['proxies'][0])
         self.assertNotIn('tun',v);self.assertEqual(r['result']['headers']['vary'],'Origin, User-Agent')
 
-    def test_xhttp_is_gated_by_ios_and_macos_capabilities(self):
-        for ua,count in [('Stash/3.4.0',1),('Stash/3.5.9',1),('Stash/3.6.0',2),('Stash/3.10.0',2),('StashMac/4.2.0',1),('StashMac/4.3.0',2),('Stash/4.2.0 Darwin/24',1),('Stash/4.0.0 iPhone',2)]:
-            with self.subTest(ua=ua):self.check(self.render({'headers':{'user-agent':ua}}),count)
+    def test_xhttp_is_complete_for_all_and_version_gated_for_single_servers(self):
+        full=self.check(self.render({'headers':{'user-agent':'Stash/3.6.0'}}),2)
+        for ua,count in [('Stash/3.4.0',1),('Stash/3.5.0',1),('Stash/3.6.0',2),('Stash/3.10.0',2),('StashMac/4.2.0',1),('StashMac/4.3.0',2),('Stash/4.2.0 Darwin/24',1),('Stash/4.0.0 iPhone',2)]:
+            with self.subTest(ua=ua):
+                req={'headers':{'user-agent':ua}}
+                self.assertEqual(self.check(self.render(req),2),full)
+                self.check(self.render(req,collection='shadowrocket-jp'),count)
 
     def test_configured_health_cadence_has_no_stash_select_timer(self):
         for interval in (900,1800):
@@ -78,12 +83,15 @@ SCRIPT
             for group in sr.splitlines():
                 if '= url-test,' in group:self.assertIn('interval='+str(interval)+',',group)
 
-    def test_versionless_explicit_stash_uses_compatible_subset(self):
+    def test_versionless_explicit_stash_uses_full_unified_profile(self):
         for ua in ['Stash','Mozilla/5.0','']:
-            with self.subTest(ua=ua):self.check(self.render({'query':{'target':'Stash'},'headers':{'user-agent':ua}}),1)
+            with self.subTest(ua=ua):
+                req={'query':{'target':'Stash'},'headers':{'user-agent':ua}}
+                self.check(self.render(req),2)
+                self.check(self.render(req,collection='shadowrocket-jp'),1)
 
     def test_filtered_nodes_do_not_leave_dangling_groups(self):
-        value=self.check(self.render({'headers':{'user-agent':'Stash/3.4.0'}}),1)
+        value=self.check(self.render({'headers':{'user-agent':'Stash/3.4.0'}},collection='shadowrocket-jp'),1)
         self.assertNotIn(self.nodes[1]['name'],json.dumps(value))
         self.assertEqual(next(g for g in value['proxy-groups'] if g['name']=='Telegram')['proxies'][0],'日常线路')
 
@@ -107,7 +115,7 @@ SCRIPT
         r=self.render({'query':{'target':'ClashMeta'},'headers':{'user-agent':'Stash/3.4.0'}})
         self.check(r,2);self.assertEqual(r['usedProfile'],'clash')
         r=self.render({'params':{'target':'Stash'},'query':{'target':'ClashMeta'},'headers':{'user-agent':'FlClash/1'}})
-        self.check(r,1);self.assertEqual(r['usedProfile'],'stash')
+        self.check(r,2);self.assertEqual(r['usedProfile'],'stash')
 
     def test_other_targets_remain_node_exports(self):
         r=self.render({'query':{'target':'Surge'},'headers':{'user-agent':'Stash/3.4.0'}})
@@ -116,7 +124,7 @@ SCRIPT
     def test_missing_profile_or_empty_compatible_set_cannot_pass(self):
         request={'query':{'target':'Stash'}}
         self.assertIn('error',self.render(request,files=[]))
-        self.assertIn('error',self.render(request,nodes=[self.nodes[1]]))
+        self.assertIn('error',self.render(request,nodes=[self.nodes[1]],collection='shadowrocket-jp'))
 
     def render_file(self,request,nodes=None,op=None):
         if op is None:
@@ -133,12 +141,12 @@ try {const input={$content:JSON.stringify({proxies:NODES}),$options:{_req:REQUES
         return json.loads(subprocess.check_output(['node','-e',script],text=True))
 
     def test_direct_file_matches_download_for_all_client_versions(self):
-        for ua in ['Stash/3.4.0','Stash/3.6.2','StashMac/4.2.0','StashMac/4.3.0','Stash','Mozilla/5.0','']:
+        for ua in ['Stash/3.4.0','Stash/3.5.0','Stash/3.6.2','StashMac/4.2.0','StashMac/4.3.0','Stash','Mozilla/5.0','']:
             with self.subTest(ua=ua):
                 req={'query':{'target':'Stash'},'headers':{'User-Agent':ua}}
-                file=self.render_file(req);download=self.render(req)
+                file=self.render_file({**req,'path':'/api/file/stash'});download=self.render(req)
                 self.assertNotIn('error',file)
-                self.assertEqual(json.loads(file['$content']),json.loads(download['result']['body']))
+                self.assertEqual(json.loads(file['$content'].split('\n',1)[1]),json.loads(download['result']['body']))
                 headers=file['$options']['_res']['headers']
                 self.assertEqual(headers['cache-control'],'private, no-store')
                 self.assertEqual(headers['vary'],'Origin, User-Agent')
@@ -152,7 +160,7 @@ try {const input={$content:JSON.stringify({proxies:NODES}),$options:{_req:REQUES
         raw_download=self.render({**req,'path':'/download/collection/all'})['result']['body']
         for raw in (raw_file,raw_download):
             stash_refresh.check(raw,url)
-            self.assertEqual(len(json.loads(raw.split('\n',1)[1])['proxies']),1)
+            self.assertEqual(len(json.loads(raw.split('\n',1)[1])['proxies']),2)
         for path in ('/download/collection/shadowrocket-jp','/download/argo-jp','/api/file/stash-copy'):
             with self.subTest(path=path):
                 stash_refresh.check(self.render({**req,'path':path})['result']['body'])
@@ -171,6 +179,19 @@ try {const input={$content:JSON.stringify({proxies:NODES}),$options:{_req:REQUES
         self.assertEqual(raw.split('\n',1)[1],self.render_file(req)['$content'])
         for path in ('/share/col/external-seven-copy','/download/collection/all','/api/file/stash'):
             stash_refresh.check(self.render_file({**req,'path':path},op=script)['$content'])
+        legacy=self.render_file({'path':'/api/file/external-seven-stash','headers':{'User-Agent':'Stash/3.4.0'}},op=script)
+        self.assertEqual(len(json.loads(legacy['$content'])['proxies']),1)
+
+    def test_unified_script_migration_reverses_only_the_scoped_fragments(self):
+        native=next(f for f in self.payload['files'] if f['name']=='stash')['process'][0]['args']['content']
+        legacy=stash_refresh.unified_file(native,complete=False)
+        self.assertEqual(stash_refresh.unified_file(legacy),native)
+        self.assertEqual(stash_refresh.unified_file(native),native)
+        self.assertEqual(stash_refresh.template(native,'stash','https://sub.example.com/s/PRIVATE_TOKEN'),native)
+        all_op=self.payload['collections'][0]['process'][0]
+        country_op=next(c['process'][0] for c in self.payload['collections'] if c['name']=='shadowrocket-jp')
+        self.assertEqual(stash_refresh.unified_export(all_op,'all',complete=False),country_op)
+        self.assertEqual(stash_refresh.unified_export(country_op,'all'),all_op)
 
     def test_refresh_url_and_first_line_are_validated(self):
         for url in ('https://user@sub.example.com/path','https://sub.example.com/path\n',
@@ -246,6 +267,6 @@ try {const input={$content:JSON.stringify({proxies:NODES}),$options:{_req:REQUES
         files=deepcopy(self.payload['files'])
         op=next(f for f in files if f['name']=='stash')['process'][0]['args']
         op['content']=op['content'].replace('stashCompatibleProxies(converted,input.$options?._req)','converted')
-        self.check(self.render({'headers':{'user-agent':'Stash/3.4.0'}},files=files),1)
+        self.check(self.render({'headers':{'user-agent':'Stash/3.4.0'}},files=files,collection='shadowrocket-jp'),1)
 
 if __name__=='__main__':unittest.main()

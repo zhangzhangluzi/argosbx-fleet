@@ -21,7 +21,7 @@ from fleet import WORKSPACE, STATE, read, active_config
 
 WORK = Path(__file__).resolve().parent
 PLAN = STATE/'server-plan.json'
-VALIDATION_VERSION = 5
+VALIDATION_VERSION = 6
 
 
 from storage import save, lock
@@ -215,15 +215,15 @@ def stage(config, payload,owner=None):
             col=copy.deepcopy(payload['collections'][0]);col['name']=prefix
             col['subscriptions']=[alias(n) for n in col['subscriptions']]
             for op in col['process']:
-                if op['type']=='Response Transformer':op['args']['arguments'].update(profile=prefix+'-clash',stash_profile=prefix+'-stash')
+                if op['type']=='Response Transformer':
+                    op['args']['arguments'].update(profile=prefix+'-clash',stash_profile=prefix+'-stash',full_stash_collection=prefix)
             request(config,'/api/collection/'+prefix,col,'PATCH')
             for key,(target,ua) in DOWNLOAD_CASES.items():
                 raw=request(config,'/download/collection/'+prefix+'?target='+target,raw=True,user_agent=ua)
                 stash_refresh.check(raw)
                 value=yaml.safe_load(raw)
                 check_profile(value)
-                full=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
-                expected=stash_expected_profile(full,key!='download-stash') if target=='Stash' else full
+                expected=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
                 if external_names:
                     import unified_external
                     native=[n for n in native_names_all if n in {p['name'] for p in expected['proxies']}]
@@ -247,7 +247,7 @@ def stage(config, payload,owner=None):
                 stash_refresh.check(raw)
                 value=yaml.safe_load(raw)
                 full=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
-                expected=stash_expected_profile(full,key!='download-stash') if target=='Stash' else full
+                expected=stash_expected_profile(full,key=='download-stash-modern') if target=='Stash' else full
                 expected=subset_profile(expected,[n for n in expected['proxies'] if n['name'] in native_names] if native_names is not None
                                         else [n for n in expected['proxies'] if any(n['name'].startswith(p+'-T-') or n['name'].startswith(p+'-U-') for p in prefixes)])
                 check_equivalent_profile(value,expected,country['name']+'/'+key)
@@ -262,13 +262,15 @@ def stage(config, payload,owner=None):
 DOWNLOAD_CASES={
     'download-clash':('ClashMeta','FlClash/0.8.99'),
     'download-stash':('Stash','Stash/3.4.0'),
+    'download-stash-3.5':('Stash','Stash/3.5.0'),
     'download-stash-modern':('Stash','Stash/3.6.0'),
 }
 
 STASH_FILE_CASES={
-    'file-stash-compatible':'Stash/3.4.0',
-    'file-stash-mac-compatible':'StashMac/4.2.0',
-    'file-stash-mac-modern':'StashMac/4.3.0',
+    'file-stash-3.4':'Stash/3.4.0',
+    'file-stash-3.5':'Stash/3.5.0',
+    'file-stash-mac-4.2':'StashMac/4.2.0',
+    'file-stash-mac-4.3':'StashMac/4.3.0',
     'file-stash-versionless':'Stash',
 }
 
@@ -283,12 +285,11 @@ def check_stash_file_cases(config,name,full,native_names=None):
     rendered={}
     for key,ua in STASH_FILE_CASES.items():
         value=yaml.safe_load(stash_file(config,name,ua))
-        expected=stash_expected_profile(full,key=='file-stash-mac-modern')
         if native_names is not None:
             import unified_external
-            present={p['name'] for p in expected['proxies']}
-            unified_external.check_dynamic_profile(value,expected,list(set(native_names)&present))
-        else:check_equivalent_profile(value,expected,key)
+            present={p['name'] for p in full['proxies']}
+            unified_external.check_dynamic_profile(value,full,list(set(native_names)&present))
+        else:check_equivalent_profile(value,full,key)
         rendered[key]=digest(value)
     return rendered
 
@@ -413,8 +414,7 @@ def verify_published(config,plan):
         check_profile(value)
         if external:
             full=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
-            expected=stash_expected_profile(full,key!='download-stash') if target=='Stash' else full
-            compare_dynamic(value,expected)
+            compare_dynamic(value,full)
         elif digest(value)!=plan['rendered_sha256'][key]:raise ValueError('客户端导出与已校验计划不符：'+key)
     for key,wanted in plan['rendered_sha256'].items():
         if not key.startswith('country-profile:'):continue
@@ -434,11 +434,13 @@ def verify_published(config,plan):
     if external:compare_dynamic(value,direct)
     elif value!=direct:raise ValueError('原统一订阅回读不一致')
     stash_url=stash_refresh.update_url('stash',public)
-    raw=read_public(stash_url,'Mozilla/5.0')
-    stash_refresh.check(raw,stash_url)
-    value=yaml.safe_load(raw);direct=yaml.safe_load(stash_file(config,'stash','Mozilla/5.0'))
-    if external:compare_dynamic(value,direct)
-    else:check_equivalent_profile(value,direct,'原统一 Stash 订阅')
+    direct=yaml.safe_load(stash_file(config,'stash','Stash/3.6.0'))
+    for ua in ('Stash/3.4.0','Stash/3.5.0','Stash/3.6.0','Mozilla/5.0'):
+        raw=read_public(stash_url,ua)
+        stash_refresh.check(raw,stash_url)
+        value=yaml.safe_load(raw)
+        if external:compare_dynamic(value,direct)
+        else:check_equivalent_profile(value,direct,'原统一 Stash 订阅 '+ua)
 
 
 def publish(config,defer_commit=False,owner=None):

@@ -11,6 +11,43 @@ RENDER = ' input.$content=ProxyUtils.yaml.safeDump(config);\n'
 BEGIN = ' // BEGIN STASH AUTO REFRESH\n'
 END = ' // END STASH AUTO REFRESH\n'
 MARKER = '#SUBSCRIBED '
+FILE_SIGNATURE = 'function stashModern(req = {}) {\n'
+FILE_FULL_GUARD = "  if (req.argosbxFullStash === true || String(req.path ?? '').startsWith('/api/file/')) return true;\n"
+FILTER = '  if (isStash) source.proxies = stashCompatibleProxies(source.proxies, req);\n'
+FULL_FILTER = (
+    '  const fullStash = isStash && sourceName === $arguments.full_stash_collection;\n'
+    '  if (isStash && !fullStash) source.proxies = stashCompatibleProxies(source.proxies, req);\n'
+)
+OPTIONS = '    $options: {_req: req},\n'
+FULL_OPTIONS = '    $options: {_req: fullStash ? {...req, argosbxFullStash: true} : req},\n'
+
+
+def select_variant(script, compatible, complete, enabled):
+    """Switch one known script fragment without regenerating the live profile."""
+    script = script.replace(complete, compatible)
+    if script.count(compatible) != 1:
+        raise ValueError('Stash 输出处理器结构已改变')
+    return script.replace(compatible, complete, 1) if enabled else script
+
+
+def unified_file(script, *, complete=True):
+    # The native file serves direct downloads and isolated copies of that file.
+    # Single-server downloads reuse it with their original request unchanged.
+    return select_variant(script, FILE_SIGNATURE, FILE_SIGNATURE + FILE_FULL_GUARD, complete)
+
+
+def unified_export(operator, collection, *, complete=True):
+    if operator.get('type') != 'Response Transformer':
+        raise ValueError('统一订阅导出处理器类型已改变')
+    args = operator['args']
+    script = select_variant(args['content'], FILTER, FULL_FILTER, complete)
+    script = select_variant(script, OPTIONS, FULL_OPTIONS, complete)
+    arguments = dict(args['arguments'])
+    if complete:
+        arguments['full_stash_collection'] = collection
+    else:
+        arguments.pop('full_stash_collection', None)
+    return {**operator, 'args': {**args, 'arguments': arguments, 'content': script}}
 
 
 def update_url(name, url):
@@ -33,6 +70,8 @@ def update_url(name, url):
 
 
 def template(script, name, url, *, staged_name=None):
+    if name == 'external-seven-stash':
+        script = script.replace(FILE_FULL_GUARD, '')
     if BEGIN in script or END in script:
         if script.count(BEGIN) != 1 or script.count(END) != 1:
             raise ValueError('Stash 更新模板标记不唯一')

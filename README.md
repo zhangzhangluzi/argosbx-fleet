@@ -52,9 +52,9 @@ python3 servers.py publish
 ## 发布与恢复
 `servers.py plan` 创建随机命名的临时 Sub-Store 对象，使用原生转换器校验 Clash、Stash 和 Shadowrocket 分组，随后删除。`publish` 检查输入和每个线上对象未被修改，记录写前日志后更新并回读原统一地址。它是可恢复的多对象发布，不是 Sub-Store 数据库级原子事务。
 
-Sub-Store 的 `/download/collection/all` 和单服务器导出会按客户端返回完整配置：FlClash 使用 Clash 模板，Stash 使用独立 Stash 模板，包含分组、分流、DNS 与去广告。可以用 `target=Stash` 明确指定格式，URL 路径中的目标优先于查询参数和 User-Agent。Stash 请求会根据版本决定是否包含 XHTTP／VLESS Encryption（iOS/tvOS ≥ 3.6、macOS ≥ 4.3）；旧版或无法识别版本时，使用不含这类节点的 3.4 兼容集合，其余节点及规则保留，国家组随实际节点重建。服务端不会移除协议入口，也不会改写加密凭据。版本依据为 [Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)。`/api/file/stash` 使用同一版本兼容逻辑，无需更换原地址；直接文件请求及通用下载均按原始客户端 User-Agent 生成配置。旧版或无法识别版本时过滤 XHTTP／VLESS Encryption，支持的版本保留完整字段。分组在过滤后重建，文件响应设置 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`，避免不同版本混用缓存。
+Sub-Store 的 `/download/collection/all` 和单服务器导出按客户端返回完整配置。FlClash 使用 Clash 模板，Stash 使用包含分组、分流、DNS 和去广告的 Stash 模板。可用 `target=Stash` 指定格式，URL 路径中的目标优先于查询参数和 User-Agent。原统一订阅 `all` 的通用下载和 `/api/file/stash` 对所有 Stash 版本交付同一份完整配置，包含 XHTTP 和 VLESS Encryption。Stash 3.4/3.5 无法使用 XHTTP。单机和独立七地区订阅继续按版本使用兼容集合，分组随实际节点重建。Stash 文件响应保留 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`。[Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)
 
-发布前后同时校验文件地址和通用下载地址，覆盖 iOS、macOS、新旧版本与无版本请求，检查 Stash 兼容集合、现代 Stash 全节点配置及 FlClash 输出。不能用 Mihomo 解析成功代替 iPhone Stash 真机验收。
+发布前后同时校验文件与通用下载，检查原统一订阅的新旧 Stash 完整输出、单机兼容集合和 FlClash 输出。发布验收检查服务端交付的配置。
 
 Stash 的完整聚合配置首行包含 `#SUBSCRIBED`，统一订阅与七国合集各自使用原链接。按单国或单机导出时不会引用聚合更新地址。已导入的配置先刷新一次，之后按客户端设置定时更新，默认 12 小时。[Stash 服务提供商订阅](https://stash.wiki/features/service-provider-subscription)
 接管现有两份 Stash 模板时，在 Sub-Store 发布机执行 `python3 -B /opt/argosbx-fleet/current/stash_refresh.py`。从标准输入传入私有 JSON，`stash` 和 `external-seven-stash` 分别对应现有统一订阅与七国分享 URL。脚本使用现有发布锁，先校验临时模板，再通过原地址回读，失败时恢复本次改动。
@@ -194,7 +194,7 @@ XHTTP 的客户端复用配置写在该入站的 `client.reuse-settings`，导�
 ## v1.2.7：规则语义与 DNS 性能
 - BrowserLeaks、DNSLeakTest、IPLeak 的页面及子域名明确走日常线路，DNS 同步；这是用途例外，不代表 WebRTC、系统或所有 DNS 路径已经无泄漏。
 - 常用 Google/YouTube/GitHub/X 域名在国内 IP 兜底之前显式分流，仍排在广告和 AI 等用途规则之后；不扩大到整个平台共享 CDN。未知域名保留需要解析的国内 IP 兜底。
-- Stash iOS/tvOS 3.6+、macOS 4.3+ 的国内 DNS 与路由共享 `rule-set:国内域名`；低版本及未知版本使用兼容分支。Stash 的 AI DNS 使用独立 Google DoH IP，经原生 `follow-rule` 送往 AI 线路；日常 DNS 保留 Cloudflare，节点解析保留独立引导，避免相互依赖。Clash 继续使用原生 `#AI线路`。
+- 现代 Stash 配置的国内 DNS 与路由共享 `rule-set:国内域名`。沿用兼容策略的订阅在低版本及未知版本下使用 `geosite:cn`。Stash 的 AI DNS 使用独立 Google DoH IP，经原生 `follow-rule` 送往 AI 线路；日常 DNS 保留 Cloudflare，节点解析保留独立引导，避免相互依赖。Clash 继续使用原生 `#AI线路`。
 - Clash/Stash 国家自动组 `lazy:true`，未使用的组不持续探测，重新使用时按原生机制检测；上层 Stash 选择组 `interval:-1`。`health.interval` 的现有 1800 秒配置保持。Shadowrocket 保留原生 30 分钟 URL 测试，不添加无依据的 lazy 字段。
 - Shadowrocket 仅对登记 Tailnet 的域名使用本地 MagicDNS，精确允许 `100.100.100.100:53`；其他明文 DNS 仍拦截。私有 IPv4/IPv6 走直连；需要设备已连接同一 Tailnet，不能把规则配置等同于建立了 Tailscale 隧道。
 - 订阅内核验证不能替代 iPhone Stash/Shadowrocket 的实际运行验收。

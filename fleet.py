@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -39,6 +40,15 @@ def validate(data):
             raise ValueError(label + ' 不能包含空白')
     def domain(value):
         check(value, r'(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}', '域名')
+    def validate_ssh(ssh):
+        ipaddress.ip_address(ssh['host'])
+        check(ssh['user'], r'[a-z_][a-z0-9_-]{0,31}', 'SSH user')
+        if type(ssh['port']) is not int or not 1 <= ssh['port'] <= 65535: raise ValueError('SSH port 无效')
+        for field in ('known_hosts', 'identity_file'):
+            value = ssh.get(field)
+            if value is not None and (not isinstance(value, str) or not value or '\n' in value):
+                raise ValueError('SSH 文件路径无效')
+        if not ssh.get('known_hosts'): raise ValueError('必须指定可信 known_hosts')
     ids, names, sources, domains, regions = set(), set(), set(), set(), {}
     for s in data['servers']:
         if s.get('status','active') not in ('active','pending'):raise ValueError('服务器 status 仅支持 active / pending')
@@ -68,15 +78,7 @@ def validate(data):
             domain(s['domains']['cf'])
             if s['domains']['cf'] in domains: raise ValueError('CF 域名重复')
             domains.add(s['domains']['cf'])
-        ssh = s['ssh']
-        ipaddress.ip_address(ssh['host'])
-        check(ssh['user'], r'[a-z_][a-z0-9_-]{0,31}', 'SSH user')
-        if type(ssh['port']) is not int or not 1 <= ssh['port'] <= 65535: raise ValueError('SSH port 无效')
-        for field in ('known_hosts', 'identity_file'):
-            value = ssh.get(field)
-            if value is not None and (not isinstance(value, str) or not value or '\n' in value):
-                raise ValueError('SSH 文件路径无效')
-        if not ssh.get('known_hosts'): raise ValueError('必须指定可信 known_hosts')
+        validate_ssh(s['ssh'])
         check(s['subscription']['name'], r'[a-zA-Z0-9_-]{1,64}', 'subscription.name')
         url(s['subscription']['url'], 'subscription.url')
         if 'cache_key' in s['subscription']:
@@ -97,6 +99,30 @@ def validate(data):
         check(sha256, r'[0-9a-f]{64}', 'subscription.protected_sources SHA256')
     if sources.intersection(protected):
         raise ValueError('受保护订阅源不能同时由服务器清单生成')
+    external_hosts = data.get('external_hosts', {})
+    if not isinstance(external_hosts, dict):
+        raise ValueError('external_hosts 必须按主机 ID 登记')
+    if external_hosts:
+        from external_host import validate_target
+        active_ids = {s['id'] for s in data['servers'] if s.get('status','active') == 'active'}
+        for ident, host in external_hosts.items():
+            check(ident, r'[a-z][a-z0-9_-]{0,31}', 'external_hosts id')
+            if ident in ids or ident == 'all':
+                raise ValueError('外部主机 ID 与原生清单或保留名称冲突')
+            if not isinstance(host, dict) or set(host) != {'hostname','source','services','ssh'}:
+                raise ValueError('外部主机需要 hostname、source、services 和 ssh')
+            validate_target(host['hostname'], host['services'])
+            if not isinstance(host['source'], str) or host['source'] not in protected:
+                raise ValueError('外部主机必须关联已保护的在线订阅源')
+            ssh = host['ssh']
+            required = {'host','port','user','identity_file','known_hosts'}
+            if not isinstance(ssh, dict) or not required <= ssh.keys() or ssh.keys() - required - {'jump_server'}:
+                raise ValueError('外部主机的 SSH 字段无效')
+            validate_ssh(ssh)
+            if not ssh['identity_file'] or not isinstance(ssh['host'], str):
+                raise ValueError('外部主机需要专用 SSH 身份文件及 IP 地址')
+            if 'jump_server' in ssh and (not isinstance(ssh['jump_server'], str) or ssh['jump_server'] not in active_ids):
+                raise ValueError('外部主机 SSH 跳板必须是已启用的原生服务器')
     if 'external_aggregate' in data['subscription']:
         from unified_external import validate as validate_external
         external=validate_external(data['subscription']['external_aggregate'])
@@ -192,15 +218,24 @@ def resolve_path(value, data=None):
 
 
 def ssh_args(server_id, data=None):
-    s = servers(data)[server_id]['ssh']
+    data = data or read()
+    external = data.get('external_hosts', {}).get(server_id)
+    s = (external if external is not None else servers(data)[server_id])['ssh']
     args = ['ssh', '-S', 'none', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(resolve_path(s['known_hosts'],data)),
             '-p', str(s['port'])]
     # A multiplexed master ignores a changed destination. Reuse it only when
     # its separately recorded connection identity still matches the inventory.
     sessions = getattr(data,'workspace',WORKSPACE) / '.vpn-deploy/ssh-sessions.json'
-    saved = json.loads(sessions.read_text()).get(server_id, {}) if sessions.exists() else {}
+    saved = json.loads(sessions.read_text()).get(server_id, {}) if external is None and sessions.exists() else {}
     if all(saved.get(k) == s[k] for k in ('host', 'port', 'user')) and saved.get('socket'):
         args[2] = str(resolve_path(saved['socket'],data))
     if s.get('identity_file'): args += ['-i', str(resolve_path(s['identity_file'],data)), '-o', 'IdentitiesOnly=yes']
+    if external is not None:
+        args += ['-o', 'ForwardAgent=no', '-o', 'UpdateHostKeys=no']
+        if s.get('jump_server'):
+            hop = ssh_args(s['jump_server'], data)
+            hop[2] = 'none'
+            proxy = shlex.join(hop[:-1] + ['-W', '%h:%p', hop[-1]])
+            args += ['-o', 'ProxyCommand=' + proxy]
     return args + [s['user'] + '@' + s['host']]

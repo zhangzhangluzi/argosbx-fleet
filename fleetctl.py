@@ -14,13 +14,22 @@ from domains import Cloudflare,build,stage,recover
 def remote(config,server,command,payload=None,allow_restart=False):
     # Only an inspection may be repeated after a failed transport. A write with
     # an unknown outcome must be recovered through its transaction journal.
-    if command=='inspect':
+    external=config.get('external_hosts',{}).get(server)
+    if external is not None:
+        if command != 'inspect' or payload is not None or allow_restart:
+            raise ValueError('外部主机通过 inspect 巡检，原生协议与域名命令需要本机接管状态')
+        candidates=[ssh_args(server,config)]
+        payload={key:external[key] for key in ('hostname','services')}
+        invocation='sudo -n /usr/bin/python3 -B /opt/argosbx-fleet/current/external_host.py'
+    elif command=='inspect':
         from lease import ssh_candidates
         candidates=list(ssh_candidates(config,server))
     else:candidates=[ssh_args(server,config)]
+    if external is None:
+        invocation='python3 -B /opt/argosbx-fleet/current/agent.py '+command+(' --allow-restart' if allow_restart else '')
     for index,candidate in enumerate(candidates):
-        args=candidate+['python3 -B /opt/argosbx-fleet/current/agent.py '+command+(' --allow-restart' if allow_restart else '')]
-        try:p=subprocess.run(args,input=json.dumps(payload) if payload is not None else '',text=True,capture_output=True,timeout=180)
+        args=candidate+[invocation]
+        try:p=subprocess.run(args,input=json.dumps(payload) if payload is not None else '',text=True,capture_output=True,timeout=35 if external is not None else 180)
         except subprocess.TimeoutExpired:
             if index+1<len(candidates):continue
             raise
@@ -31,6 +40,12 @@ def remote(config,server,command,payload=None,allow_restart=False):
 def main():
     p=argparse.ArgumentParser();p.add_argument('command',choices=['inspect','protocol-plan','protocol-apply','protocol-recover','domain-plan','domain-stage','domain-commit','domain-recover','xhttp-stage','xhttp-commit','xhttp-recover','diagnose','certificate-audit','cf-audit','dependency-audit']);p.add_argument('--config');p.add_argument('--server',required=True);p.add_argument('--allow-restart',action='store_true');p.add_argument('--observer');p.add_argument('--output');checks=p.add_mutually_exclusive_group();checks.add_argument('--verify-writes',action='store_true');checks.add_argument('--recover-writes',action='store_true');a=p.parse_args()
     config=read(a.config)
+    if a.server in config.get('external_hosts',{}):
+        if a.observer or a.output or a.verify_writes or a.recover_writes:
+            raise ValueError('外部主机巡检仅接受 --server 和 --config')
+        result=remote(config,a.server,a.command,allow_restart=a.allow_restart)
+        print(json.dumps(result,ensure_ascii=False))
+        return 0 if result['services_active'] else 2
     if a.command=='dependency-audit':
         import dependency_audit
         from fleet import resolve_path

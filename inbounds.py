@@ -29,7 +29,7 @@ def x25519(binary='/root/agsbx/xray'):
 def engines(state):
     result=copy.deepcopy(state.get('engines',{}))
     for binding in state['bindings'].values():
-        result[binding['path']]={k:binding[k] for k in ('core','service')}
+        result.setdefault(binding['path'],{}).update({k:binding[k] for k in ('core','service')})
     return result
 
 def create(ident,p,certificates,keygen=x25519):

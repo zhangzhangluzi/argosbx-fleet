@@ -16,11 +16,21 @@ def remote(config,server,command,payload=None,allow_restart=False):
     # an unknown outcome must be recovered through its transaction journal.
     external=config.get('external_hosts',{}).get(server)
     if external is not None:
-        if command != 'inspect' or payload is not None or allow_restart:
-            raise ValueError('外部主机通过 inspect 巡检，原生协议与域名命令需要本机接管状态')
         candidates=[ssh_args(server,config)]
-        payload={key:external[key] for key in ('hostname','services')}
-        invocation='sudo -n /usr/bin/python3 -B /opt/argosbx-fleet/current/external_host.py'
+        envelope={key:external[key] for key in ('hostname','services')}
+        if 'protocols' in external:
+            if command not in ('inspect','plan','planned','apply','commit','recover'):
+                raise ValueError('已接管主机仅支持巡检和协议管理')
+            if allow_restart and command not in ('apply','recover'):
+                raise ValueError('仅应用与恢复阶段可显式允许重启')
+            invocation='sudo -n /usr/bin/python3 -B /opt/argosbx-fleet/current/attached.py '+command
+            if allow_restart:invocation+=' --allow-restart'
+            if payload is not None:envelope['parameters']=payload
+        else:
+            if command != 'inspect' or payload is not None or allow_restart:
+                raise ValueError('外部主机通过 inspect 巡检，原生协议与域名命令需要本机接管状态')
+            invocation='sudo -n /usr/bin/python3 -B /opt/argosbx-fleet/current/external_host.py'
+        payload=envelope
     elif command=='inspect':
         from lease import ssh_candidates
         candidates=list(ssh_candidates(config,server))
@@ -29,7 +39,8 @@ def remote(config,server,command,payload=None,allow_restart=False):
         invocation='python3 -B /opt/argosbx-fleet/current/agent.py '+command+(' --allow-restart' if allow_restart else '')
     for index,candidate in enumerate(candidates):
         args=candidate+[invocation]
-        try:p=subprocess.run(args,input=json.dumps(payload) if payload is not None else '',text=True,capture_output=True,timeout=35 if external is not None else 180)
+        timeout=35 if external is not None and 'protocols' not in external else 180
+        try:p=subprocess.run(args,input=json.dumps(payload) if payload is not None else '',text=True,capture_output=True,timeout=timeout)
         except subprocess.TimeoutExpired:
             if index+1<len(candidates):continue
             raise
@@ -42,10 +53,16 @@ def main():
     config=read(a.config)
     if a.server in config.get('external_hosts',{}):
         if a.observer or a.output or a.verify_writes or a.recover_writes:
-            raise ValueError('外部主机巡检仅接受 --server 和 --config')
-        result=remote(config,a.server,a.command,allow_restart=a.allow_restart)
+            raise ValueError('外部主机不使用诊断专用选项')
+        host=config['external_hosts'][a.server]
+        if 'protocols' in host and a.command in ('protocol-plan','protocol-apply','protocol-recover'):
+            from attached_publish import manage
+            file=Path(a.config or os.environ.get('ARGOSBX_SERVERS_FILE',DEFAULT)).expanduser().resolve()
+            result=manage(config,file,a.server,a.command,remote,a.allow_restart)
+        else:
+            result=remote(config,a.server,a.command,allow_restart=a.allow_restart)
         print(json.dumps(result,ensure_ascii=False))
-        return 0 if result['services_active'] else 2
+        return 2 if a.command=='inspect' and not result['services_active'] else 0
     if a.command=='dependency-audit':
         import dependency_audit
         from fleet import resolve_path

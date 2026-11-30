@@ -32,6 +32,8 @@ sha256sum -c SHA256SUMS &&
 
 已有独立订阅来源的机器可以登记在私有清单的 `external_hosts`。以主机 ID 为键，填写 `hostname`、`services`、`ssh` 和已列入 `protected_sources` 的 `source`。SSH 可用 `jump_server` 引用现有原生服务器，目标机与跳板分别使用可信主机密钥。安装维护包后运行 `python3 fleetctl.py inspect --server <主机 ID>` 读取内核、磁盘和服务状态。原订阅来源继续由 Sub-Store 发布。
 
+接管已有入站时，由管理员通过 `attached.py adopt` 提供当前 Sub-Store 已解析的节点及各运行服务的配置文件映射。命令回读可原样用作私有清单同一主机的 `protocols`、`certificates`，默认值来自正在运行的配置。同类型两个入站各有独立标识，使用 `enabled` 启停，并保持登记标识和认证身份。之后使用 `fleetctl.py protocol-plan`、`protocol-apply`、`protocol-recover`。应用阶段只在客户端参数需要更新时写原来源。需要重启原生服务或切换 CF 路由的变更须在维护窗口明确加 `--allow-restart`；计划仍可随时校验。
+
 如果订阅服务器出现大响应停滞，先在独立客户端比较默认 TCP 分段与较小分段。确认有效后，可在仅由 Caddy 监听 TCP 8443 的订阅服务器执行 `python3 subscription_mss.py stage`；规则只调整新建 IPv4 连接的 MSS，不影响现有连接或 UDP。外部客户端验证通过后执行 `commit`，失败执行 `recover`；若未提交，4 分钟后自动回滚。`verify` 可只读检查持久服务和规则，代理内核不会重启。该规则不能修复 Cloudflare 边缘到客户端的独立网络故障。
 
 对已确认存在相同回程问题、且登记的 ShadowTLS 由 sing-box 监听 TCP 2448 的服务器，可使用同一命令并添加 `--profile shadowtls`。该配置使用独立规则和回滚日志，只调整该端口新建 IPv4 连接；修改 ShadowTLS 端口后，`verify` 会报告不匹配，需重新评估并调整规则。

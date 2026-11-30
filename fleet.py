@@ -104,16 +104,33 @@ def validate(data):
         raise ValueError('external_hosts 必须按主机 ID 登记')
     if external_hosts:
         from external_host import validate_target
+        from protocols import validate_settings
         active_ids = {s['id'] for s in data['servers'] if s.get('status','active') == 'active'}
+        managed_sources=set()
         for ident, host in external_hosts.items():
             check(ident, r'[a-z][a-z0-9_-]{0,31}', 'external_hosts id')
             if ident in ids or ident == 'all':
                 raise ValueError('外部主机 ID 与原生清单或保留名称冲突')
-            if not isinstance(host, dict) or set(host) != {'hostname','source','services','ssh'}:
+            base={'hostname','source','services','ssh'}
+            if not isinstance(host, dict) or set(host) not in (base,base|{'protocols','certificates'}):
                 raise ValueError('外部主机需要 hostname、source、services 和 ssh')
             validate_target(host['hostname'], host['services'])
             if not isinstance(host['source'], str) or host['source'] not in protected:
                 raise ValueError('外部主机必须关联已保护的在线订阅源')
+            if host['source'] in managed_sources:raise ValueError('外部主机须各自关联独立订阅源')
+            managed_sources.add(host['source'])
+            if 'protocols' in host:
+                validate_settings(host['protocols'],complete=True)
+                certificates=host['certificates']
+                if not isinstance(certificates,dict) or not any(p['enabled'] for p in host['protocols'].values()):
+                    raise ValueError('接管主机需要证书映射和至少一个启用入站')
+                for ref,pair in certificates.items():
+                    check(ref,r'[a-zA-Z0-9_-]{1,64}','证书引用')
+                    if (not isinstance(pair,dict) or set(pair)!={'certificate_file','key_file'}
+                            or any(not isinstance(path,str) or not path.startswith('/') or '\n' in path for path in pair.values())):
+                        raise ValueError('接管主机的证书文件须为绝对路径')
+                if any(p.get('certificate') not in certificates for p in host['protocols'].values() if 'certificate' in p):
+                    raise ValueError('接管主机的入站缺少证书引用')
             ssh = host['ssh']
             required = {'host','port','user','identity_file','known_hosts'}
             if not isinstance(ssh, dict) or not required <= ssh.keys() or ssh.keys() - required - {'jump_server'}:

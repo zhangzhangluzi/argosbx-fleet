@@ -8,11 +8,12 @@ from pathlib import Path
 import tempfile
 import time
 
-def atomic(path,body,mode=0o600):
+def atomic(path,body,mode=0o600,owner=None):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
     fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as f:
+            if owner is not None:os.fchown(f.fileno(),*owner)
             os.fchmod(f.fileno(),mode);f.write(body if isinstance(body,bytes) else body.encode());f.flush();os.fsync(f.fileno())
         os.replace(tmp,path)
         d=os.open(path.parent,os.O_RDONLY)

@@ -52,11 +52,18 @@ def cloudflare_health(state):
 
 
 def validate_native(state,values):
+    locations=engines(state)
     for path,c in values.items():
-        core=engines(state)[path]['core']
+        engine=locations[path];core=engine['core']
         with tempfile.TemporaryDirectory(prefix='argosbx-check-') as d:
             f=Path(d)/'config.json';save(f,c)
-            cmd([BIN[core]]+(['run','-test'] if core=='xray' else ['check'])+['-c',str(f)])
+            cmd([engine.get('binary',BIN[core])]+(['run','-test'] if core=='xray' else ['check'])+['-c',str(f)])
+
+def write_native(path,body):
+    path=Path(path)
+    if path.is_symlink():raise ValueError('原生配置为符号链接，无法安全应用')
+    info=path.stat()
+    atomic(path,body,mode=info.st_mode&0o777,owner=(info.st_uid,info.st_gid))
 
 def plan(desired):
     if (HOME/'xhttp-journal.json').exists():raise ValueError('XHTTP 验收事务待提交或恢复')
@@ -66,11 +73,17 @@ def plan(desired):
         if sha(Path(path).read_text())!=wanted:raise ValueError('服务配置已被外部修改，需要重新核对并 adopt')
     updated=copy.deepcopy(state)
     if 'certificates' in desired:updated['certificates']=desired['certificates']
+    attached='baseline_exports' in state
+    if attached and set(desired['protocols'])!=set(state['protocols']):
+        raise ValueError('已接管主机须保留登记的入站标识，使用 enabled 启停')
+    if attached and any(protocol_type(i,p)!=protocol_type(i,state['protocols'][i]) for i,p in desired['protocols'].items()):
+        raise ValueError('已接管入站的协议类型与身份必须一致')
     candidate,updated,changes=reconcile(before,updated,desired['protocols'])
     after=render(candidate,updated,desired['protocols'])
     updated['protocols']=desired['protocols']
-    from ech import configure
-    configure(after,updated)
+    if not attached:
+        from ech import configure
+        configure(after,updated)
     validate_native(updated,after)
     from listeners import check
     check(before,after)
@@ -88,6 +101,11 @@ def planned():
     return {'protocols':p['state_after']['protocols'],'certificates':p['state_after']['certificates'],
             'previous_protocols':p['state_before']['protocols'],'restart_required':p['services']}
 
+def planned_source(p):
+    expected=configs(p['state_before'])
+    for item in p['files']:expected[item['path']]=json.loads(item['after'])
+    return export(expected,p['state_after'])
+
 def restore(allow_restart=False):
     if not JOURNAL.exists():return {'recovery':'nothing'}
     j=json.loads(JOURNAL.read_text());fail=[]
@@ -103,7 +121,7 @@ def restore(allow_restart=False):
     if source and TARGET.exists() and TARGET.read_text() not in (source['before'],source['after']):fail.append('subscription source')
     if fail:raise RuntimeError('检测到第三方修改，保留恢复日志：'+','.join(fail))
     for item in reversed(j['files']):
-        if Path(item['path']).read_text()==item['after']:atomic(item['path'],item['before'])
+        if Path(item['path']).read_text()==item['after']:write_native(item['path'],item['before'])
     save(STATE,j['state_before'])
     for service in j.get('restarts_attempted',[]):cmd(['systemctl','restart',service])
     if source:
@@ -133,13 +151,14 @@ def apply(allow_restart=False,defer_commit=False):
     # must recognize a crash after saving STATE but before writing the source.
     updated['native_sha256']={path:sha(next((f['after'] for f in p['files'] if f['path']==path),Path(path).read_text())) for path in state['native_sha256']}
     source_stat=TARGET.stat() if TARGET.exists() else None
-    expected=configs(state)
-    for f in p['files']:expected[f['path']]=json.loads(f['after'])
-    p['source']={'before':TARGET.read_text() if source_stat else None,'after':yaml.safe_dump(export(expected,updated),allow_unicode=True,sort_keys=False),
+    source_before=TARGET.read_text() if source_stat else None
+    expected_source=planned_source(p)
+    source_after=source_before if source_before is not None and yaml.safe_load(source_before)==expected_source else yaml.safe_dump(expected_source,allow_unicode=True,sort_keys=False)
+    p['source']={'before':source_before,'after':source_after,
                  'uid':source_stat.st_uid if source_stat else 0,'gid':source_stat.st_gid if source_stat else 0,'mode':source_stat.st_mode&0o777 if source_stat else 0o640}
     p['restarts_attempted']=[];save(JOURNAL,p)
     try:
-        for f in p['files']:atomic(f['path'],f['after'])
+        for f in p['files']:write_native(f['path'],f['after'])
         for service in p['services']:
             p['restarts_attempted'].append(service);save(JOURNAL,p)
             cmd(['systemctl','restart',service]);cmd(['systemctl','is-active','--quiet',service])
@@ -169,6 +188,10 @@ def export_source(_applying=False):
         cmd(['systemctl','is-active','--quiet',s])
     value=export(current,state);body=yaml.safe_dump(value,allow_unicode=True,sort_keys=False)
     if TARGET.exists() and yaml.safe_load(TARGET.read_text())==value:return {'nodes':len(value['proxies']),'changed':False}
+    if 'baseline_exports' in state:
+        info=TARGET.stat()
+        write_source(body,info.st_uid,info.st_gid,info.st_mode&0o777)
+        return {'nodes':len(value['proxies']),'changed':True}
     group=cmd(['systemctl','show','caddy-sub','-p','Group','--value']).strip() or 'caddy-sub'
     write_source(body,0,grp.getgrnam(group).gr_gid,0o640)
     return {'nodes':len(value['proxies']),'changed':True}

@@ -124,48 +124,61 @@ def entry(config,binding):
     if len(found)!=1:raise ValueError('协议映射缺失或重复: '+binding['tag'])
     return found[0]
 
-def adopt(configs,clients,services):
+def inbound_protocol(inbound):
+    kind=inbound.get('type',inbound.get('protocol'))
+    if kind=='hysteria2':
+        return 'salamander' if inbound.get('obfs',{}).get('type')=='salamander' else 'hy2'
+    if kind=='vless' and inbound.get('streamSettings',{}).get('network')=='xhttp':return 'xhttp'
+    return {'hysteria':'hy2','anytls':'anytls','shadowtls':'shadowtls','vmess':'cf','vless':'reality'}.get(kind)
+
+def adopt(configs,clients,services,mapping=None):
+    """An explicit (config path, tag) mapping retains multiple bindings of one type."""
     bindings={};templates={}
+    ids={item['name']:ident for ident,item in mapping.items()} if mapping is not None else {}
+    inputs={(item['path'],item['tag']):ident for ident,item in mapping.items()} if mapping is not None else {}
     for n in clients:
         if n.get('type')=='vmess' and n.get('network')=='ws' and not n.get('tls'):continue
-        ident=classify(n)
+        ident=classify(n) if mapping is None else ids.get(n['name'])
+        if ident is None:raise ValueError('源节点缺少登记的入站绑定')
         if ident in templates:raise ValueError('同协议源节点重复')
         templates[ident]=copy.deepcopy(n)
     for path,c in configs.items():
         for n in c['inbounds']:
-            t=n.get('type',n.get('protocol'))
-            ident={'hysteria':'hy2','anytls':'anytls','shadowtls':'shadowtls','hysteria2':'salamander','vmess':'cf','vless':'reality'}.get(t)
-            if t=='vless' and n.get('streamSettings',{}).get('network')=='xhttp':ident='xhttp'
+            kind=inbound_protocol(n)
+            ident=kind if mapping is None else inputs.get((path,n.get('tag')))
             if not ident:continue
+            if ident not in templates or kind!=classify(templates[ident]):raise ValueError('服务端入站与源节点协议不一致')
             if ident in bindings:raise ValueError('同协议存在多个入站，需要显式映射')
             bindings[ident]={'path':path,'tag':n['tag'],'core':'sing-box' if 'type' in n else 'xray','service':services[path],'inbound':copy.deepcopy(n)}
     if set(bindings)!=set(templates):raise ValueError('服务端与源节点的协议集合不一致')
     state={'schema':1,'bindings':bindings,'templates':templates,'certificates':{},'protocols':{}}
     for ident,b in bindings.items():
         n=entry(configs[b['path']],b);p={'enabled':True,'port':n.get('listen_port',n.get('port')),'listen':n.get('listen','0.0.0.0')}
+        kind=classify(templates[ident])
+        if kind!=ident:p['type']=kind
         tls=n.get('tls',n.get('streamSettings',{}).get('tlsSettings'))
-        if tls and ident!='reality':
+        if tls and kind!='reality':
             if b['core']=='sing-box': cert,key=tls['certificate_path'],tls['key_path']
             else:cert,key=tls['certificates'][0]['certificateFile'],tls['certificates'][0]['keyFile']
             pair={'certificate_file':cert,'key_file':key}
             ref=next((k for k,v in state['certificates'].items() if v==pair), 'tls'+str(len(state['certificates'])+1))
             state['certificates'][ref]=pair;p.update(certificate=ref,sni=templates[ident].get('sni',templates[ident].get('servername')),alpn=tls.get('alpn',[]))
-        if ident=='reality':
+        if kind=='reality':
             if b['core']=='sing-box':
                 r=n['tls']['reality'];p.update(sni=n['tls']['server_name'],cover_host=r['handshake']['server'],cover_port=r['handshake']['server_port'])
             else:
                 r=n['streamSettings']['realitySettings'];host,port=r.get('target',r.get('dest')).rsplit(':',1)
                 p.update(sni=r['serverNames'][0],cover_host=host,cover_port=int(port))
-        if ident=='shadowtls':p.update(cover_host=n['handshake']['server'],cover_port=n['handshake']['server_port'])
-        if ident=='cf':
+        if kind=='shadowtls':p.update(cover_host=n['handshake']['server'],cover_port=n['handshake']['server_port'])
+        if kind=='cf':
             path=n['transport']['path'] if b['core']=='sing-box' else n['streamSettings']['wsSettings']['path']
             original=templates[ident]['ws-opts']['path']
             if '/'+path.lstrip('/')!='/'+original.lstrip('/'):raise ValueError('CF WebSocket 路径与客户端不一致')
             p.update(sni=templates[ident]['servername'],ws_path=original)
-        if ident=='xhttp':p.update(sni=templates[ident]['servername'],path=n['streamSettings']['xhttpSettings']['path'],mode=n['streamSettings']['xhttpSettings']['mode'])
-        if ident=='anytls':p['padding_scheme']=n.get('padding_scheme',[])
-        p['client']={k:v for k,v in templates[ident].items() if k in CLIENT_BY_TYPE[ident]}
-        if ident=='xhttp' and templates[ident].get('xhttp-opts',{}).get('reuse-settings'):
+        if kind=='xhttp':p.update(sni=templates[ident]['servername'],path=n['streamSettings']['xhttpSettings']['path'],mode=n['streamSettings']['xhttpSettings']['mode'])
+        if kind=='anytls':p['padding_scheme']=n.get('padding_scheme',[])
+        p['client']={k:v for k,v in templates[ident].items() if k in CLIENT_BY_TYPE[kind]}
+        if kind=='xhttp' and templates[ident].get('xhttp-opts',{}).get('reuse-settings'):
             p['client']['reuse-settings']=copy.deepcopy(templates[ident]['xhttp-opts']['reuse-settings'])
         state['protocols'][ident]=p
     validate_settings(state['protocols'])
@@ -202,12 +215,13 @@ def render(configs,state,desired):
             if b['core']=='sing-box':
                 n['tls'].update(certificate_path=c['certificate_file'],key_path=c['key_file'])
                 if p.get('alpn') or 'alpn' in n['tls']:n['tls']['alpn']=p.get('alpn',[])
+                if 'baseline_exports' in state and 'server_name' in n['tls']:n['tls']['server_name']=p['sni']
             else:
                 tls=n['streamSettings']['tlsSettings'];tls['certificates'][0].update(certificateFile=c['certificate_file'],keyFile=c['key_file'])
                 tls['alpn']=p.get('alpn',[])
         if kind=='reality':
             if b['core']=='sing-box':
-                if ipaddress.ip_address(p['listen']).is_unspecified:n['listen']='::'
+                if 'baseline_exports' not in state and ipaddress.ip_address(p['listen']).is_unspecified:n['listen']='::'
                 n['tls']['server_name']=p['sni'];n['tls']['reality']['handshake'].update(server=p['cover_host'],server_port=p['cover_port'])
             else:
                 r=n['streamSettings']['realitySettings'];r['serverNames']=[p['sni']];r['target']=p['cover_host']+':'+str(p['cover_port']);r.pop('dest',None)
@@ -246,7 +260,9 @@ def export(configs,state):
             else:
                 r=n['streamSettings']['realitySettings'];shorts=r['shortIds'];node.update(uuid=n['settings']['clients'][0]['id'],servername=r['serverNames'][0])
             node['reality-opts']['short-id']=node['reality-opts']['short-id'] if str(node['reality-opts']['short-id']) in shorts else shorts[0]
-        elif kind=='hy2':node.update(password=n['settings']['clients'][0]['auth'],sni=p['sni'],alpn=p['alpn'])
+        elif kind=='hy2':
+            password=n['users'][0]['password'] if b['core']=='sing-box' else n['settings']['clients'][0]['auth']
+            node.update(password=password,sni=p['sni'],alpn=p['alpn'])
         elif kind in ('anytls','salamander'):
             node.update(password=n['users'][0]['password'],sni=p['sni'])
             node.pop('alpn',None)
@@ -263,8 +279,23 @@ def export(configs,state):
             node.update(port=443,server=p['sni'],servername=p['sni'],uuid=n['settings']['clients'][0]['id'])
             node['xhttp-opts'].update(path=p['path'],mode=p['mode'],host=p['sni'])
             if reuse is not None:node['xhttp-opts']['reuse-settings']=reuse
+            elif 'baseline_exports' in state:node['xhttp-opts'].pop('reuse-settings',None)
         from ech import client_options
         node.pop('ech-opts',None)
         node.update(client_options(state,ident,n))
+        if ident in state.get('baseline_exports',{}):
+            node=export_delta(template,state['baseline_exports'][ident],node)
         result.append(node)
     return {'proxies':result}
+
+
+def export_delta(template,baseline,candidate):
+    # Preserve the source's defaults, name and transport options that Fleet
+    # never edited. Changing a native-only value must not rewrite a client.
+    result=copy.deepcopy(template)
+    missing=object()
+    for key in baseline.keys() | candidate.keys():
+        if baseline.get(key,missing)==candidate.get(key,missing):continue
+        if key in candidate:result[key]=candidate[key]
+        else:result.pop(key,None)
+    return result

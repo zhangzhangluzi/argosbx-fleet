@@ -64,6 +64,8 @@ class ExternalHostsTest(unittest.TestCase):
         self.assertEqual(args[-1], 'operator@192.0.2.80')
         self.assertIn('UserKnownHostsFile=/keys/known', args)
         self.assertIn('StrictHostKeyChecking=yes', args)
+        self.assertIn('-C', args)
+        self.assertIn('ServerAliveInterval=8', args)
         proxy = shlex.split(next(arg.split('=', 1)[1] for arg in args if arg.startswith('ProxyCommand=')))
         self.assertEqual(proxy[2], 'none')
         self.assertIn('StrictHostKeyChecking=yes', proxy)

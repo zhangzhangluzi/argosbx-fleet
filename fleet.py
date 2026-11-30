@@ -249,7 +249,8 @@ def ssh_args(server_id, data=None):
         args[2] = str(resolve_path(saved['socket'],data))
     if s.get('identity_file'): args += ['-i', str(resolve_path(s['identity_file'],data)), '-o', 'IdentitiesOnly=yes']
     if external is not None:
-        args += ['-o', 'ForwardAgent=no', '-o', 'UpdateHostKeys=no']
+        args += ['-C', '-o', 'ServerAliveInterval=8', '-o', 'ServerAliveCountMax=3',
+                 '-o', 'ForwardAgent=no', '-o', 'UpdateHostKeys=no']
         if s.get('jump_server'):
             hop = ssh_args(s['jump_server'], data)
             hop[2] = 'none'

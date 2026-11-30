@@ -157,8 +157,23 @@ def manage(config, file, ident, command, remote, allow_restart):
         if allow_restart or path.exists() or cf_path.exists():
             raise ValueError('计划阶段不接受重启；若有事务请先 protocol-recover')
         return remote(config, ident, 'plan', selected)
-    if command == 'protocol-recover' and not path.exists():
-        return remote(config, ident, 'recover', allow_restart=allow_restart)
+    if command == 'protocol-recover':
+        if not path.exists():
+            if cf_path.exists():raise ValueError('找到未归属的 CF 事务，保留日志')
+            return remote(config, ident, 'recover', allow_restart=allow_restart)
+        journal = json.loads(path.read_text())
+        validate_journal(config,file,journal,ident)
+        if (not cf_path.exists() and not journal['attempted'] and not journal['temporary']
+                and len(set(journal['source_sha256']))==1):
+            # A prior release may have created a publication journal even
+            # though nothing outside this host was written.
+            if journal.get('commit_ready'):
+                finalize(config,file,ident,journal,remote)
+                result = {'recovery':'committed'}
+            else:
+                result = remote(config,ident,'recover',allow_restart=allow_restart)
+            path.unlink()
+            return result
     if command == 'protocol-apply':
         if path.exists() or cf_path.exists():
             raise ValueError('先恢复上次协议事务')
@@ -168,8 +183,12 @@ def manage(config, file, ident, command, remote, allow_restart):
         if checked['restart_required'] and not allow_restart:
             raise ValueError('本次会重启 '+','.join(checked['restart_required'])+'；未应用，须在维护窗口明确允许重启')
         from tunnels import routes
-        if not allow_restart and routes({'protocols':checked['previous_protocols']})!=routes({'protocols':checked['protocols']}):
+        changed_routes=routes({'protocols':checked['previous_protocols']})!=routes({'protocols':checked['protocols']})
+        if not allow_restart and changed_routes:
             raise ValueError('本次会切换 CF 路由；未应用，须在维护窗口明确允许')
+        if not changed_routes and checked['source_after']==checked['source_before']:
+            result = remote(config,ident,'apply',{'plan_id':checked['plan_id'],'defer_commit':False},allow_restart)
+            return {**result,'subscription_updated':False,'original_subscription_preserved':True}
     with lock(fleet.STATE/'publisher.lock'), coordinator(config), backend_transport.connection(config):
         if command == 'protocol-recover':
             journal = json.loads(path.read_text())

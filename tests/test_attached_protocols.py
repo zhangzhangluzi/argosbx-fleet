@@ -87,6 +87,21 @@ class AttachedAgentTest(unittest.TestCase):
 
 
 class AttachedPublicationTest(unittest.TestCase):
+    def test_apply_native_only_does_not_open_subscription_relay(self):
+        cfg = {'external_hosts':{'vm':{'source':'kept','protocols':{},'certificates':{}}}}
+        plan = {'protocols':{},'certificates':{},'previous_protocols':{},'restart_required':[],
+                'plan_id':'matched','source_before':[{'name':'kept'}],'source_after':[{'name':'kept'}]}
+        calls = []
+        def remote(config, ident, action, payload=None, allow_restart=False):
+            calls.append((action,payload))
+            return plan if action=='planned' else {'applied':True,'verification_pending':False,'restarted':[]}
+        with tempfile.TemporaryDirectory() as temp, patch.object(fleet,'STATE',Path(temp)), \
+                patch.object(publisher,'coordinator') as coordinator:
+            result = publisher.manage(cfg,Path(temp)/'inventory','vm','protocol-apply',remote,False)
+            coordinator.assert_not_called()
+        self.assertEqual(calls,[('planned',None),('apply',{'plan_id':'matched','defer_commit':False})])
+        self.assertFalse(result['subscription_updated'])
+
     def test_preserve_source_without_identical_uri_reformatting(self):
         desired = [{'name':'original','port':443}]
         source = {'name':'kept','source':'local','enabled':True,'content':'original URI\n'}

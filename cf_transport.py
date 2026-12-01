@@ -215,7 +215,9 @@ class SSHTransport:
         with self.io_lock:
             if self.closed:raise RuntimeError('CF 管理通道已关闭；未回退本机出口')
             # A failed write may already have reached Cloudflare: never replay it.
-            attempts=2 if method.upper()=='GET' else 1
+            # Two verified-forward reads, then one memory-only remote read.
+            # A write is attempted once even if its outcome is unknown.
+            attempts=3 if method.upper()=='GET' else 1
             for attempt in range(attempts):
                 try:
                     if self.exec_mode:return self._exec_request(path,method,body,headers)
@@ -229,6 +231,8 @@ class SSHTransport:
                     return self._request(path,method,body,headers)
                 except (OSError,http.client.HTTPException):
                     if attempt+1==attempts:raise
+                    if attempt>=1 and not self.exec_mode:
+                        self._stop();self.exec_mode=True
 
     def info(self):
         if self.exec_mode:

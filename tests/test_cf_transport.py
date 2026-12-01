@@ -60,6 +60,17 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(self.transport.request('/client/v4/zones'),(200,b'{}'))
         self.assertEqual(ensure.call_count,2);self.assertEqual(request.call_count,2)
 
+    def test_twice_failed_get_can_fall_back_to_verified_remote_read(self):
+        self.transport.proc=Mock(poll=Mock(return_value=None))
+        self.transport.observed_ip=self.transport.expected_ip
+        with patch.object(self.transport,'ensure') as ensure, \
+             patch.object(self.transport,'_request',side_effect=[socket.timeout(),socket.timeout()]) as request, \
+             patch.object(self.transport,'_exec_request',return_value=(200,b'{}')) as remote:
+            self.assertEqual(self.transport.request('/client/v4/zones'),(200,b'{}'))
+        self.assertEqual(ensure.call_count,2);self.assertEqual(request.call_count,2)
+        remote.assert_called_once()
+        self.assertTrue(self.transport.exec_mode)
+
     def test_write_timeout_is_never_replayed(self):
         with patch.object(self.transport,'ensure') as ensure, \
              patch.object(self.transport,'_request',side_effect=socket.timeout()) as request:

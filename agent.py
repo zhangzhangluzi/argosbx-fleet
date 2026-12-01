@@ -283,6 +283,8 @@ def main():
             r['unfinished_transactions']=[p.name for p in HOME.glob('*journal.json')]
             r['source_matches']=TARGET.exists() and yaml.safe_load(TARGET.read_text())==export(configs(s),s) if r['native_configuration_matches'] else False
             r['certificate_health']=certificate_health(s)
+            import upstream_health
+            r['upstream_health']=upstream_health.summary(s['server_id'])
             r['cloudflare_health']=cloudflare_health(s)
             import udp6_redirect
             if udp6_redirect.CONFIG.exists():r['ipv6_hy2_redirect']=udp6_redirect.verify()

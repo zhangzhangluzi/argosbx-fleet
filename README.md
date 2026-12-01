@@ -69,6 +69,8 @@ Stash 的完整聚合配置首行包含 `#SUBSCRIBED`，统一订阅与七国合
 定时订阅源导出遇到其他维护事务占锁时，最多等待 30 秒后取得锁再执行；等待超时、配置漂移或实际导出错误仍会报告失败。计划、应用等其他操作保持原有的即时锁冲突保护。
 订阅健康检查可以附加到既有 `argosbx-source.service`。将维护包的 `argosbx-subscription-health.service` 安装到 systemd，并把 `argosbx-source-subscription-health.conf` 作为出源服务的 drop-in。`/etc/argosbx-fleet/subscription-health.json` 由 root 独享，包含既有 FlClash `url`、`observer`（`jp`／`us`）和 `minimum_by_prefix` 节点数下限。读取由 systemd 以独立凭据交付。日美检查公网，美国额外将原 HTTPS 域名与端口固定解析到本机 Caddy。每 30 分钟最多执行一次，每次记录 TCP、TLS、首包、完整配置校验与观测时间。
 
+聚合服务器可以另行启用来源新鲜度检查：`python3 -B /opt/argosbx-fleet/current/upstream_health_setup.py stage` 安装独立检查服务并附加到已有源导出定时任务，再执行 `systemctl start argosbx-upstream-health@us.service`（按实际服务器 ID 替换 `us`），通过 `agent.py inspect` 核对 `upstream_health` 与最近成功时间，验收成功后用同一脚本的 `commit` 完成。失败时执行 `recover`，只撤销该次新建的文件；并发修改会阻止自动覆盖。检查以 Sub-Store 用户的现有只读访问能力直接请求远程来源，校验 HTTPS 和节点结构，不使用聚合缓存，不复制订阅凭据；正常最多每 30 分钟一次，失败后每 5 分钟重试，连续两次失败时 systemd 单元标为失败。此状态供本机及运维检查读取，不会主动推送通知。
+
 跨机代理验收默认通过现役远端 loopback DNS `127.0.0.53` 测实际 UDP。对允许公网 DNS 的服务，验收用 `udp_dns_profile: public`，分别要求 `1.1.1.1:53` 和 `8.8.8.8:53` 返回匹配的 SOCKS UDP DNS 应答。记录两个目的端点及各自结果，独立于 HTTPS 和出口匹配。
 服务器端未完成的协议事务由 `fleetctl.py protocol-recover --server jp` 恢复；已尝试重启过的服务在恢复时也会重启，未重启过的事务不会触发服务重启。恢复命令也默认拒绝重启，只有明确指定 `--allow-restart` 才会恢复已重启的服务；恢复前统一核对原生文件、登记状态和订阅源，存在外部修改时整次停止。恢复同时还原源文件和读取权限，清除过期计划；未恢复事务会阻止定时导出和发布。
 ## 域名迁移

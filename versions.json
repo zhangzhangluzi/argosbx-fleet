@@ -1,12 +1,12 @@
 {
-  "version": "v1.2.61",
+  "version": "v1.2.62",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"
   ],
   "validated_stable": {
     "xray": "26.11.9",
-    "sing-box": "1.14.6",
+    "sing-box": "1.14.7",
     "cloudflared": "2026.11.2",
     "sub-store": "2.44.34",
     "caddy": "2.11.9",

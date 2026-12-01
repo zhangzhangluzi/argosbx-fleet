@@ -1,5 +1,6 @@
 """CF management must remain TLS-verified and fail closed on the selected relay."""
 import copy
+import base64
 import http.server
 import io
 import json
@@ -92,6 +93,113 @@ class TransportTests(unittest.TestCase):
         with patch.object(cf_transport.subprocess,'run',side_effect=subprocess.CalledProcessError(255,'ssh',stderr='PRIVATE')),patch('urllib.request.urlopen') as direct:
             with self.assertRaises(RuntimeError) as caught:self.transport.request('/client/v4/zones')
         self.assertNotIn('PRIVATE',str(caught.exception));direct.assert_not_called()
+
+    def test_remote_dns_uses_configured_jump_only_after_direct_ssh_fails(self):
+        direct=self.transport.candidates[0]
+        jump=direct[:-1]+['-o','ProxyCommand=fixture-jump',direct[-1]]
+        self.transport.candidates=[direct,jump]
+        failure=subprocess.CalledProcessError(255,'ssh',stderr='PRIVATE')
+        success=subprocess.CompletedProcess('ssh',0,stdout='["1.1.1.1"]',stderr='')
+        with patch.object(cf_transport.subprocess,'run',side_effect=[failure,success]) as run:
+            self.assertEqual(self.transport.resolve(),['1.1.1.1'])
+        self.assertEqual(run.call_count,2)
+        self.assertIn('ProxyCommand=fixture-jump',run.call_args_list[1].args[0])
+        self.assertNotIn('PRIVATE',str(run.call_args_list[1].args))
+
+    def test_invalid_remote_dns_does_not_try_another_path(self):
+        self.transport.candidates=[self.transport.args,self.transport.args]
+        invalid=subprocess.CompletedProcess('ssh',0,stdout='["127.0.0.1"]',stderr='')
+        with patch.object(cf_transport.subprocess,'run',return_value=invalid) as run:
+            with self.assertRaisesRegex(RuntimeError,'未回退本机出口'):
+                self.transport.resolve()
+        self.assertEqual(run.call_count,1)
+
+    def test_forward_uses_jump_before_sending_token_if_direct_ssh_closed(self):
+        direct=self.transport.candidates[0]
+        jump=direct[:-1]+['-o','ProxyCommand=fixture-jump',direct[-1]]
+        self.transport.candidates=[direct,jump]
+        dead=Mock();dead.poll.return_value=255;dead.wait.return_value=0
+        live,ready,reservation,_=self.launch(None)
+        def respond(path,*args,**kwargs):
+            if path=='/cdn-cgi/trace':
+                self.transport.connection=Mock();self.transport.connection.sock=Mock()
+                return 200,b'ip=192.0.2.10\n'
+            return 200,b'{"success":true}'
+        request=Mock(side_effect=respond)
+        with patch.object(self.transport,'resolve',return_value=['1.1.1.1','1.0.0.1']), \
+             patch.object(cf_transport.socket,'socket',return_value=reservation), \
+             patch.object(cf_transport.socket,'create_connection',return_value=ready), \
+             patch.object(cf_transport.subprocess,'Popen',side_effect=[dead,live]) as popen, \
+             patch.object(self.transport,'_request',request):
+            self.transport.request('/client/v4/zones',headers={'Authorization':'Bearer fixture-secret'})
+        self.assertEqual(popen.call_count,2)
+        self.assertIn('ProxyCommand=fixture-jump',popen.call_args_list[1].args[0])
+        self.assertNotIn('fixture-secret',' '.join(popen.call_args_list[1].args[0]))
+        self.assertEqual(request.call_args_list[0].args,('/cdn-cgi/trace',))
+        self.assertEqual(request.call_args_list[1].args[0],'/client/v4/zones')
+        self.assertTrue(self.transport.info()['verified'])
+
+    def test_exec_fallback_uses_ssh_stdin_and_reports_verified_exit(self):
+        probe=subprocess.CompletedProcess('ssh',0,stdout=b'',stderr=b'')
+        response=subprocess.CompletedProcess('ssh',0,stdout=json.dumps({'ok':True,'status':200,
+                    'body':base64.b64encode(b'{}').decode(),'observed':'192.0.2.10'}).encode(),stderr=b'')
+        with patch.object(self.transport,'ensure',side_effect=RuntimeError('forward unavailable')), \
+             patch.object(cf_transport.subprocess,'run',side_effect=[probe,response]) as run:
+            status,body=self.transport.request('/client/v4/zones',headers={'Authorization':'Bearer fixture-secret'})
+        self.assertEqual((status,body),(200,b'{}'))
+        self.assertNotIn('fixture-secret',' '.join(run.call_args_list[1].args[0]))
+        self.assertIn(b'fixture-secret',run.call_args_list[1].kwargs['input'])
+        self.assertTrue(self.transport.info()['verified'])
+        self.assertFalse(self.transport.info()['token_stored_on_relay'])
+        self.assertTrue(self.transport.info()['token_present_in_relay_memory'])
+
+    def test_exec_write_failure_is_never_replayed(self):
+        probe=subprocess.CompletedProcess('ssh',0,stdout=b'',stderr=b'')
+        with patch.object(self.transport,'ensure',side_effect=RuntimeError('forward unavailable')), \
+             patch.object(cf_transport.subprocess,'run',side_effect=[probe,subprocess.TimeoutExpired('ssh',45)]) as run:
+            with self.assertRaises(OSError):
+                self.transport.request('/client/v4/zones',method='PATCH',body=b'fixture')
+        self.assertEqual(run.call_count,2)
+
+    def test_exec_rejects_wrong_exit_and_closes_channel(self):
+        probe=subprocess.CompletedProcess('ssh',0,stdout=b'',stderr=b'')
+        result=subprocess.CompletedProcess('ssh',31,stdout=b'{"ok":false,"error":"unverified_exit"}',stderr=b'')
+        with patch.object(self.transport,'ensure',side_effect=RuntimeError('forward unavailable')), \
+             patch.object(cf_transport.subprocess,'run',side_effect=[probe,result]) as run:
+            with self.assertRaisesRegex(RuntimeError,'未发送管理令牌'):
+                self.transport.request('/client/v4/zones',method='POST',body=b'fixture')
+        self.assertEqual(run.call_count,2)
+        with self.assertRaisesRegex(RuntimeError,'已关闭'):
+            self.transport.request('/client/v4/zones')
+
+    def test_remote_process_does_not_send_token_before_exit_trace(self):
+        conn=Mock();conn.sock=Mock()
+        trace=Mock(status=200);trace.read.return_value=b'ip=198.51.100.20\n'
+        conn.getresponse.return_value=trace
+        payload={'expected':'192.0.2.10','path':'/client/v4/zones','method':'POST',
+                 'headers':{'Authorization':'Bearer fixture-secret'},'body':None}
+        output=io.StringIO()
+        with patch.object(cf_transport.http.client,'HTTPSConnection',return_value=conn), \
+             patch.object(sys,'stdin',io.StringIO(json.dumps(payload))),patch.object(sys,'stdout',output):
+            with self.assertRaises(SystemExit):exec(cf_transport.REMOTE_REQUEST,{'__name__':'__main__'})
+        self.assertEqual(conn.request.call_count,1)
+        self.assertEqual(conn.request.call_args.args,('GET','/cdn-cgi/trace'))
+        self.assertNotIn('fixture-secret',output.getvalue())
+
+    def test_remote_process_trace_and_api_share_verified_connection(self):
+        conn=Mock();conn.sock=Mock()
+        trace=Mock(status=200);trace.read.return_value=b'ip=192.0.2.10\n'
+        api=Mock(status=200);api.read.return_value=b'{}';conn.getresponse.side_effect=[trace,api]
+        payload={'expected':'192.0.2.10','path':'/client/v4/zones','method':'GET',
+                 'headers':{'Authorization':'Bearer fixture-secret'},'body':None}
+        output=io.StringIO()
+        with patch.object(cf_transport.http.client,'HTTPSConnection',return_value=conn), \
+             patch.object(sys,'stdin',io.StringIO(json.dumps(payload))),patch.object(sys,'stdout',output):
+            exec(cf_transport.REMOTE_REQUEST,{'__name__':'__main__'})
+        self.assertTrue(json.loads(output.getvalue())['ok'])
+        self.assertEqual(conn.request.call_count,2)
+        self.assertEqual(conn.request.call_args_list[0].args,('GET','/cdn-cgi/trace'))
+        self.assertNotIn('fixture-secret',output.getvalue())
 
     def test_dead_established_channel_does_not_reopen_or_fallback(self):
         self.transport.observed_ip=self.transport.expected_ip;self.transport.proc=Mock(poll=Mock(return_value=255))

@@ -9,6 +9,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import dns_policy as policy
+from routing_policy import LAN_DIRECT_RULE
 
 
 class RemoteControlTests(unittest.TestCase):
@@ -26,7 +27,7 @@ class RemoteControlTests(unittest.TestCase):
             base = yaml.safe_load((ROOT / 'templates' / ('base-'+client+'.yaml')).read_text())
             result = policy.harden_config(base, client, hosts={})
             rules = result['rules']
-            self.assertEqual(rules[0], 'DST-PORT,53,REJECT')
+            self.assertEqual(rules[:2], [LAN_DIRECT_RULE, 'DST-PORT,53,REJECT'])
             for domain in policy.REMOTE_CONTROL_DOMAINS:
                 self.assertLess(rules.index('DOMAIN-SUFFIX,'+domain+',DIRECT'),
                                 rules.index('RULE-SET,广告域名,去广告'))
@@ -37,7 +38,7 @@ class RemoteControlTests(unittest.TestCase):
             self.assertEqual(policy.harden_config(result, client, hosts={}), result)
             self.assertEqual(policy.REMOTE_CONTROL_RULE in rules, client == 'clash')
             if client == 'clash':
-                self.assertEqual(rules[1], policy.REMOTE_CONTROL_RULE)
+                self.assertEqual(rules[2], policy.REMOTE_CONTROL_RULE)
                 self.assertEqual(result['find-process-mode'], 'strict')
             self.assertEqual(result['dns']['nameserver'],
                              [u+('#日常线路' if client == 'clash' else '') for u in policy.REMOTE])

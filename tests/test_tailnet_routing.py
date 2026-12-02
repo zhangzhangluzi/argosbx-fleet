@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import dns_policy as policy
 import fleet
+from routing_policy import LAN_DIRECT_RULE
 
 TAILNET = {'magic_dns_suffix': 'tail-example.ts.net'}
 
@@ -41,7 +42,7 @@ class RoutingTests(unittest.TestCase):
             result = policy.harden_config(base, client, hosts={}, tailscale=TAILNET)
             self.assertEqual(base, before)
             rules, dns = result['rules'], result['dns']
-            self.assertEqual(rules[:2], [policy.MAGIC_DNS_RULE, 'DST-PORT,53,REJECT'])
+            self.assertEqual(rules[:3], [LAN_DIRECT_RULE, policy.MAGIC_DNS_RULE, 'DST-PORT,53,REJECT'])
             for r in ('DOMAIN-SUFFIX,tail-example.ts.net,DIRECT',
                       'IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
                       'IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve'):

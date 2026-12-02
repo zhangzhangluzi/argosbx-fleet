@@ -173,7 +173,9 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(policy[key][0].startswith('https://223.6.6.6/'))
             self.assertIn('1.1.1.1',policy['+.googleapis.cn'][0])
             self.assertTrue(v['rules'].index('DOMAIN-SUFFIX,googleapis.cn,日常线路')<v['rules'].index('DOMAIN-SUFFIX,cn,DIRECT'))
-            self.assertEqual(v['rules'][0],'DST-PORT,53,REJECT')
+            lan_rule = 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
+            self.assertEqual(v['rules'][:2], [lan_rule, 'DST-PORT,53,REJECT'])
+            self.assertEqual(v['rules'].count(lan_rule), 1)
             self.assertIn('DOMAIN-SUFFIX,feishucdn.com,DIRECT',v['rules'])
     def test_health_policy_rejects_accidental_5_minutes(self):
         config=json.loads((Path(__file__).resolve().parents[1]/'templates/servers.example.json').read_text());config['health']={'interval':300}

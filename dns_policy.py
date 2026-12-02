@@ -6,7 +6,8 @@ from pathlib import Path
 
 
 from fleet import host_map
-from routing_policy import AI_DOMAINS, DIAGNOSTIC_DOMAINS, OVERSEAS_DOMAINS, ai_rules, overseas_rules
+from routing_policy import (AI_DOMAINS, DIAGNOSTIC_DOMAINS, OVERSEAS_DOMAINS, ai_rules,
+                            overseas_rules, prioritize_lan_direct)
 
 BOOTSTRAP = ['https://223.5.5.5/dns-query', 'https://223.6.6.6/dns-query']
 REMOTE = ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query']
@@ -100,8 +101,8 @@ def harden_config(original, client, hosts=None, tailscale=None):
     dns.pop('fallback', None)
     dns.pop('fallback-filter', None)
     if client == 'clash':
-        # Keep the plaintext DNS guard first; process rules cover pure IP and
-        # changing relay addresses before generic UDP and foreign-IP fallbacks.
+        # Process rules follow the plaintext DNS guard and precede generic
+        # UDP and foreign-IP fallbacks for remote-control traffic.
         config['rules'] = [r for r in config['rules'] if r != REMOTE_CONTROL_RULE]
         config['rules'].insert(config['rules'].index('DST-PORT,53,REJECT') + 1, REMOTE_CONTROL_RULE)
         if config.get('find-process-mode') not in ('strict', 'always'):
@@ -144,6 +145,7 @@ def harden_config(original, client, hosts=None, tailscale=None):
         dns['fake-ip-filter'] = list(dict.fromkeys(dns.get('fake-ip-filter', []) + [suffix]))
         if client == 'clash':
             tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + TAILSCALE_CIDRS))
+    config['rules'] = prioritize_lan_direct(config['rules'])
     return config
 
 

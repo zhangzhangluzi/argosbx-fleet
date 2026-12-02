@@ -1,4 +1,5 @@
 """Shared application routing; no broad platform or login-domain bypasses."""
+LAN_DIRECT_RULE = 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
 AI_DOMAINS = ('chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com', 'claude.ai', 'anthropic.com', 'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com', 'notebooklm.google.com', 'notebooklm.google', 'notebook.google', 'copilot.microsoft.com', 'copilot.com', 'copilot.cloud.microsoft', 'grok.com', 'grok.x.ai', 'accounts.x.ai', 'api.x.ai', 'console.x.ai')
 
 DIAGNOSTIC_DOMAINS = ['browserleaks.com', 'dnsleaktest.com', 'ipleak.net']
@@ -7,6 +8,10 @@ DIAGNOSTIC_DOMAINS = ['browserleaks.com', 'dnsleaktest.com', 'ipleak.net']
 OVERSEAS_DOMAINS = ['google.com', 'youtube.com', 'youtu.be', 'ytimg.com',
                     'googlevideo.com', 'github.com', 'githubusercontent.com',
                     'githubassets.com', 'x.com', 'twitter.com', 't.co', 'twimg.com']
+
+
+def prioritize_lan_direct(rules):
+    return [LAN_DIRECT_RULE, *(rule for rule in rules if rule != LAN_DIRECT_RULE)]
 
 
 def overseas_rules(rules):

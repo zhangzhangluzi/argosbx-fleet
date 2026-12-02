@@ -33,6 +33,17 @@ class RuleOptimizationTests(unittest.TestCase):
                 self.assertIn('IP-CIDR,1.1.1.1/32,日常线路,no-resolve',v['rules'])
                 self.assertEqual(v['dns']['proxy-server-nameserver'],policy.BOOTSTRAP)
 
+    def test_lan_names_bypass_fake_ip_and_use_system_dns(self):
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                dns = self.profile(client)['dns']
+                for pattern in ('*', '+.lan'):
+                    self.assertEqual(dns['fake-ip-filter'].count(pattern), 1)
+                    self.assertEqual(dns['nameserver-policy'][pattern], ['system'])
+                self.assertIn('*.local', dns['fake-ip-filter'])
+                self.assertIn('+.chatgpt.com', dns['nameserver-policy'])
+                self.assertNotIn('system', dns['nameserver'])
+
     def test_shadowrocket_tailnet_and_ads_are_native_and_scoped(self):
         src=(ROOT/'templates/base-shadowrocket.conf').read_text()
         args={'hosts':{},'tailscale':{'magic_dns_suffix':'tail-example.ts.net'},'ads_url':'https://sub.example/ads'}

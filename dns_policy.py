@@ -50,6 +50,13 @@ DNS_IPV6 = ['2606:4700:4700::1111', '2606:4700:4700::1001',
             '2400:3200::1', '2400:3200:baba::1']
 TAILSCALE_CIDRS = ['100.64.0.0/10', 'fd7a:115c:a1e0::/48']
 MAGIC_DNS_RULE = 'IP-CIDR,100.100.100.100/32,DIRECT,no-resolve'
+LAN_DNS_PATTERNS = ('*', '+.lan')
+
+
+def merge_lan_dns(dns):
+    filters = dns.setdefault('fake-ip-filter', [])
+    filters.extend(pattern for pattern in LAN_DNS_PATTERNS if pattern not in filters)
+    dns.setdefault('nameserver-policy', {}).update({pattern: ['system'] for pattern in LAN_DNS_PATTERNS})
 
 
 def console_routes():
@@ -145,6 +152,7 @@ def harden_config(original, client, hosts=None, tailscale=None):
         dns['fake-ip-filter'] = list(dict.fromkeys(dns.get('fake-ip-filter', []) + [suffix]))
         if client == 'clash':
             tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + TAILSCALE_CIDRS))
+    merge_lan_dns(dns)
     config['rules'] = prioritize_lan_direct(config['rules'])
     return config
 

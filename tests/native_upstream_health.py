@@ -91,8 +91,8 @@ with tempfile.TemporaryDirectory(prefix='fleet-source-ci-', dir='/run') as temp:
         def reset_clock():
             state = json.loads(state_path.read_text())
             state['last_attempt'] = 0
-        for source in state['sources']:
-            source['last_attempt'] = 0
+            for source in state['sources']:
+                source['last_attempt'] = 0
             state_path.write_text(json.dumps(state))
 
         success = start(True)

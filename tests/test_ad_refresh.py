@@ -84,21 +84,37 @@ class AdRefreshTests(unittest.TestCase):
             ad_rules.refresh(before, 'mihomo')
             compile_rules.assert_not_called()
 
-    def test_refresh_adds_exact_hongguo_lf_hosts(self):
-        lf = {'ads3-normal-lf.zijieapi.com', 'ads5-normal-lf.zijieapi.com'}
+    def test_refresh_adds_exact_hongguo_ad_hosts(self):
+        additions = {
+            'ads3-normal-lq.zijieapi.com', 'ads5-normal-lq.zijieapi.com',
+            'api-access.pangolin-sdk-toutiao2.com', 'api-access.pangolin-sdk-toutiao3.com',
+            'api-access.pangolin-sdk-toutiao4.com',
+            *(f'v{index}-reading-ad.qznovelvod.com' for index in (5, 6, 9, 11, 13, 26, 96)),
+            'v5-bd-daily-reading-ad.qznovelvod.com', 'v5-se-sjy-daily-reading-ad.qznovelvod.com',
+        }
         upstream = ('.applovin.com\n.doubleclick.net\n.google-analytics.com\n'
                     'pixel.facebook.com\nanalytics.tiktok.com\napi.appsflyersdk.com\n')
-        previous = set(upstream.splitlines()).union(set(ad_rules.EXTRA_ADS) - lf)
+        previous = set(upstream.splitlines()) | {
+            'ads-video-al.xhscdn.com', 'ads-video-qc.xhscdn.com', 'adsdk.vivo.com.cn',
+            'ads3-normal-lf.zijieapi.com', 'ads5-normal-lf.zijieapi.com',
+        }
         with patch.object(ad_rules, 'upstream_domains', return_value=('1' * 40, upstream)), \
                 patch.object(ad_rules, 'compile_snapshot') as compile_rules:
             ad_rules.refresh({'domains': '\n'.join(sorted(previous)) + '\n'}, 'mihomo')
         compile_rules.assert_called_once()
         entries = set(compile_rules.call_args.args[1].splitlines())
-        self.assertEqual(entries - previous, lf)
+        self.assertEqual(entries - previous, additions)
         self.assertEqual(previous - entries, set())
-        for host in ('ads3-normal-lq.zijieapi.com', 'sample.ads3-normal-lf.zijieapi.com',
-                     'api5-normal-lf.fqnovel.com'):
+        for host in ('ads0-normal-lq.zijieapi.com', 'ads4-normal-lq.zijieapi.com',
+                     'api-access.pangolin-sdk-toutiao5.com', 'sample.ads3-normal-lq.zijieapi.com',
+                     'sample.v11-reading-ad.qznovelvod.com', *ad_rules.HONGGUO_PLAYBACK_SAMPLES):
             self.assertFalse(ad_rules.matches(host, entries), host)
+
+    def test_snapshot_rejects_exact_or_suffix_blocking_hongguo_playback(self):
+        for domain in ('api5-normal-lf.fqnovel.com', '.qznovelvod.com', '.fqnovelvod.com'):
+            with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, '广告名单覆盖红果播放域名'):
+                ad_rules.snapshot('1' * 40, domain + '\n', ad_rules.MRS_MAGIC)
+        ad_rules.snapshot('1' * 40, 'v11-reading-ad.qznovelvod.com\n', ad_rules.MRS_MAGIC)
 
     def test_failed_readback_restores_both_scopes_and_active_state(self):
         api = {'subscription': {'backend_url': 'http://127.0.0.1:3001/fixture'}}

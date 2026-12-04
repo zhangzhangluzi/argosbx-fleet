@@ -25,10 +25,24 @@ MRS_MAGIC = bytes.fromhex('28b52ffd')
 REF = r'[0-9a-f]{40}'
 MANAGED_SNAPSHOT = '@sub-store'
 STATE_FILE = 'fleet-ad-state'
-# Exact ad-delivery and SDK hosts selected from AWAvenue Only.Ads.
+# Exact ad hosts from AWAvenue Only.Ads and the Hongguo playback and DNS reports.
 EXTRA_ADS = (
     'ads-video-al.xhscdn.com', 'ads-video-qc.xhscdn.com', 'adsdk.vivo.com.cn',
     'ads3-normal-lf.zijieapi.com', 'ads5-normal-lf.zijieapi.com',
+    'ads3-normal-lq.zijieapi.com', 'ads5-normal-lq.zijieapi.com',
+    'api-access.pangolin-sdk-toutiao2.com', 'api-access.pangolin-sdk-toutiao3.com',
+    'api-access.pangolin-sdk-toutiao4.com',
+    'v5-reading-ad.qznovelvod.com', 'v6-reading-ad.qznovelvod.com',
+    'v9-reading-ad.qznovelvod.com', 'v11-reading-ad.qznovelvod.com',
+    'v13-reading-ad.qznovelvod.com', 'v26-reading-ad.qznovelvod.com',
+    'v96-reading-ad.qznovelvod.com', 'v5-bd-daily-reading-ad.qznovelvod.com',
+    'v5-se-sjy-daily-reading-ad.qznovelvod.com',
+)
+HONGGUO_PLAYBACK_SAMPLES = (
+    'api5-normal-lf.fqnovel.com', 'api5-normal-sinfonlineb.fqnovel.com',
+    'reading.snssdk.com', 'v11-reading-video.qznovelvod.com',
+    'v5-reading-video.qznovelvod.com', 'v6-reading-video.qznovelvod.com',
+    'v5-reading-video.fqnovelvod.com', 'qznovelvod.com', 'fqnovelvod.com',
 )
 BLOCK_SAMPLES = ('ms.applovin.com', 'probe.r.applovin.com', 'googleads.g.doubleclick.net',
                  'www.google-analytics.com', 'pixel.facebook.com', 'analytics.tiktok.com',
@@ -159,11 +173,15 @@ def validate(snapshot):
         raise ValueError('广告快照版本无效')
     domains = snapshot['domains']
     rows = domains.splitlines()
-    if (not rows or len(domains.encode()) > MAX_BYTES or len(set(rows)) != len(rows)
+    entries = set(rows)
+    if (not rows or len(domains.encode()) > MAX_BYTES or len(entries) != len(rows)
             or any(not re.fullmatch(r'\.?' + DOMAIN, row) for row in rows)
             or len(rows) != snapshot['domain_count']
             or sha(domains.encode()) != snapshot['domains_sha256']):
         raise ValueError('广告快照的文本名单校验失败')
+    for host in HONGGUO_PLAYBACK_SAMPLES:
+        if matches(host, entries):
+            raise ValueError('广告名单覆盖红果播放域名：' + host)
     mrs = base64.b64decode(snapshot['mrs'], validate=True)
     if len(mrs) > MAX_BYTES or not mrs.startswith(MRS_MAGIC) or sha(mrs) != snapshot['mrs_sha256']:
         raise ValueError('广告快照的 MRS 文件校验失败')

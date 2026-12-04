@@ -1,6 +1,8 @@
 """Shared application routing; no broad platform or login-domain bypasses."""
 LAN_DIRECT_RULE = 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
 AI_DOMAINS = ('chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com', 'claude.ai', 'anthropic.com', 'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com', 'notebooklm.google.com', 'notebooklm.google', 'notebook.google', 'copilot.microsoft.com', 'copilot.com', 'copilot.cloud.microsoft', 'grok.com', 'grok.x.ai', 'accounts.x.ai', 'api.x.ai', 'console.x.ai')
+AI_EXACT_DOMAINS = ('platform.claude.com', 'docs.claude.com')
+TELEGRAM_DOMAINS = ('telegram.org', 't.me', 'telegram.me', 'telegra.ph', 'telesco.pe', 'telegram.dog')
 
 DIAGNOSTIC_DOMAINS = ['browserleaks.com', 'dnsleaktest.com', 'ipleak.net']
 # Small explicit fast path, after purpose/ad rules and before resolving IP rules.
@@ -24,8 +26,39 @@ def overseas_rules(rules):
 
 def ai_rules(rules):
     rules=list(rules)
-    indexes=[i for i,r in enumerate(rules) if r.endswith(",AI线路")]
-    at=indexes[0] if indexes else next((i for i,r in enumerate(rules) if r.startswith(("RULE-SET,国内", "GEOIP,CN", "MATCH,", "FINAL,"))),len(rules))
-    before=[r for r in rules[:at] if not r.endswith(",AI线路")]
-    after=[r for r in rules[at:] if not r.endswith(",AI线路")]
-    return before+["DOMAIN-SUFFIX,"+d+",AI线路" for d in AI_DOMAINS]+after
+    managed = ([f'DOMAIN,{host},AI线路' for host in AI_EXACT_DOMAINS]
+               + [f'DOMAIN-SUFFIX,{host},AI线路' for host in AI_DOMAINS])
+    at = next((i for i, rule in enumerate(rules) if rule.endswith(',AI线路')), None)
+    if at is None:
+        at = next((i for i, rule in enumerate(rules)
+                   if rule.startswith(('RULE-SET,国内', 'GEOIP,CN', 'MATCH,', 'FINAL,'))), len(rules))
+    return rules[:at] + managed + [rule for rule in rules[at:] if not rule.endswith(',AI线路')]
+
+
+def telegram_rules(rules):
+    managed = [f'DOMAIN-SUFFIX,{host},Telegram' for host in TELEGRAM_DOMAINS]
+    at = next((i for i, rule in enumerate(rules) if rule in managed), None)
+    if at is None:
+        return rules
+    return rules[:at] + managed + [rule for rule in rules[at:] if rule not in managed]
+
+
+LOCAL_DISCOVERY_RULES = (
+    'IP-CIDR,224.0.0.251/32,DIRECT,no-resolve',
+    'IP-CIDR,239.255.255.250/32,DIRECT,no-resolve',
+    'IP-CIDR6,ff02::fb/128,DIRECT,no-resolve',
+    'IP-CIDR6,ff02::c/128,DIRECT,no-resolve',
+)
+UDP_REJECT = 'NETWORK,UDP,REJECT'
+
+
+def protect_udp_fallback(rules):
+    if 'NETWORK,UDP,日常线路' not in rules and 'NETWORK,UDP,UDP线路' not in rules:
+        return rules
+    rules = [rule for rule in rules if rule not in LOCAL_DISCOVERY_RULES and rule != UDP_REJECT]
+    if rules[-1:] != ['MATCH,日常线路']:
+        raise ValueError('缺少末尾的日常线路兜底')
+    # The engine skips a rule whose selected outbound cannot forward UDP.
+    # Local discovery needs to stay ahead of that final catch-all.
+    before = rules.index('RULE-SET,国内IP,DIRECT')
+    return rules[:before] + list(LOCAL_DISCOVERY_RULES) + rules[before:-1] + [UDP_REJECT, rules[-1]]

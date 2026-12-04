@@ -4,7 +4,9 @@ import yaml
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import dns_policy as policy
-from routing_policy import AI_DOMAINS,DIAGNOSTIC_DOMAINS,OVERSEAS_DOMAINS
+from routing_policy import (AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS,
+                            LAN_DIRECT_RULE, LOCAL_DISCOVERY_RULES, OVERSEAS_DOMAINS,
+                            TELEGRAM_DOMAINS, UDP_REJECT)
 
 class RuleOptimizationTests(unittest.TestCase):
     def profile(self,client):
@@ -44,6 +46,55 @@ class RuleOptimizationTests(unittest.TestCase):
                 self.assertIn('+.chatgpt.com', dns['nameserver-policy'])
                 self.assertNotIn('system', dns['nameserver'])
 
+    def test_application_hosts_have_scoped_rules_and_dns(self):
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                profile = self.profile(client)
+                rules, dns = profile['rules'], profile['dns']['nameserver-policy']
+                ad_at = rules.index('RULE-SET,广告域名,去广告')
+                cn_at = rules.index('RULE-SET,国内域名,DIRECT')
+                for host in AI_EXACT_DOMAINS:
+                    self.assertLess(ad_at, rules.index(f'DOMAIN,{host},AI线路'))
+                    self.assertLess(rules.index(f'DOMAIN,{host},AI线路'), cn_at)
+                    self.assertNotIn(f'DOMAIN-SUFFIX,{host},AI线路', rules)
+                    self.assertNotIn('+.' + host, dns)
+                    expected = [url + '#AI线路' for url in policy.REMOTE] if client == 'clash' else policy.STASH_AI_DNS
+                    self.assertEqual(dns[host], expected)
+                expected = [url + '#Telegram' for url in policy.REMOTE] if client == 'clash' else policy.STASH_TELEGRAM_DNS
+                for host in TELEGRAM_DOMAINS:
+                    rule = f'DOMAIN-SUFFIX,{host},Telegram'
+                    self.assertEqual(rules.count(rule), 1)
+                    self.assertLess(rules.index(rule), cn_at)
+                    self.assertEqual(dns['+.' + host], expected)
+                tg_ips = [r for r in rules if r.startswith(('IP-CIDR,', 'IP-CIDR6,')) and ',Telegram,' in r]
+                self.assertEqual(len(tg_ips), 14 + (2 if client == 'stash' else 0))
+                for rule in policy.STASH_TELEGRAM_DNS_RULES:
+                    if client == 'stash':
+                        self.assertLess(rules.index(rule), cn_at)
+                    else:
+                        self.assertNotIn(rule, rules)
+
+    def test_resolver_backup_and_udp_guard_preserve_direct_and_ad_rules(self):
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                profile = self.profile(client)
+                rules, dns = profile['rules'], profile['dns']
+                self.assertEqual(rules[0], LAN_DIRECT_RULE)
+                self.assertEqual(rules[-2:], [UDP_REJECT, 'MATCH,日常线路'])
+                udp_at = rules.index(UDP_REJECT)
+                self.assertLess(rules.index('RULE-SET,国内IP,DIRECT'), udp_at)
+                for rule in (*LOCAL_DISCOVERY_RULES, 'RULE-SET,广告域名,去广告',
+                             'DST-PORT,53,REJECT', policy.DOMESTIC_DOH_ROUTE):
+                    self.assertLess(rules.index(rule), udp_at)
+                    self.assertEqual(rules.count(rule), 1)
+                self.assertNotIn('DOMAIN,doh.pub,日常线路', rules)
+                expected = [url + ('#DIRECT' if client == 'clash' else '') for url in policy.DOMESTIC_RESOLVERS]
+                for name in ('+.cn', 'rule-set:国内域名', '+.feishu.cn', '+.todesk.com'):
+                    self.assertEqual(dns['nameserver-policy'][name], expected)
+                if client == 'clash':
+                    self.assertEqual(dns['direct-nameserver'], expected)
+                self.assertEqual(dns['default-nameserver'], policy.BOOTSTRAP)
+
     def test_shadowrocket_tailnet_and_ads_are_native_and_scoped(self):
         src=(ROOT/'templates/base-shadowrocket.conf').read_text()
         args={'hosts':{},'tailscale':{'magic_dns_suffix':'tail-example.ts.net'},'ads_url':'https://sub.example/ads'}
@@ -58,3 +109,9 @@ class RuleOptimizationTests(unittest.TestCase):
         self.assertLess(text.index('DOMAIN,ads.applovin.com,日常线路'),text.index(ads))
         self.assertLess(text.index(ads),text.index('GEOIP,CN,DIRECT'))
         self.assertNotIn('PASS',text)
+        self.assertIn('dns-server = ' + policy.LOCAL_DOH + '\n', text)
+        self.assertIn('fallback-dns-server = ' + policy.BACKUP_LOCAL_DOH + '\n', text)
+        self.assertIn('udp-policy-not-supported-behaviour = REJECT\n', text)
+        for host in AI_EXACT_DOMAINS:
+            self.assertLess(text.index(ads), text.index(f'DOMAIN,{host},AI线路\n'))
+        self.assertLess(text.index('DOMAIN-SUFFIX,telegram.dog,Telegram'), text.index('GEOIP,CN,DIRECT'))

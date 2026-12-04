@@ -1,3 +1,9 @@
+# ArgoSBX Fleet v1.2.63
+
+补齐 Claude 控制台、文档及 Telegram 官方短链分流。FlClash、Stash 将这些域名的 DNS 查询交给对应策略。国内常用域名增加 DNSPod DoH，保留 AliDNS。
+
+为 FlClash 和 Stash 的 UDP 代理规则增加末尾拒绝，保留国内、局域网和设备发现先行规则。局域网子网优先直连，短主机名及 `.lan` 由系统 DNS 解析。
+
 # ArgoSBX Fleet v1.2.62
 
 新机安装器固定 sing-box 1.14.7 的上游双架构资产和校验摘要；维护包更新不会替换正在运行的代理进程。

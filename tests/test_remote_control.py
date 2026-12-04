@@ -32,7 +32,7 @@ class RemoteControlTests(unittest.TestCase):
                 self.assertLess(rules.index('DOMAIN-SUFFIX,'+domain+',DIRECT'),
                                 rules.index('RULE-SET,广告域名,去广告'))
                 self.assertEqual(result['dns']['nameserver-policy']['+.'+domain],
-                                 [policy.LOCAL_DOH+('#DIRECT' if client == 'clash' else '')])
+                                 [url + ('#DIRECT' if client == 'clash' else '') for url in policy.DOMESTIC_RESOLVERS])
                 if client == 'clash':
                     self.assertIn('+.'+domain, result['dns']['fake-ip-filter'])
             self.assertEqual(policy.harden_config(result, client, hosts={}), result)

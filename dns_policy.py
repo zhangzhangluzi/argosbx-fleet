@@ -6,14 +6,17 @@ from pathlib import Path
 
 
 from fleet import host_map
-from routing_policy import (AI_DOMAINS, DIAGNOSTIC_DOMAINS, OVERSEAS_DOMAINS, ai_rules,
-                            overseas_rules, prioritize_lan_direct)
+from routing_policy import (AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS, OVERSEAS_DOMAINS,
+                            TELEGRAM_DOMAINS, ai_rules, overseas_rules,
+                            prioritize_lan_direct, protect_udp_fallback, telegram_rules)
 
 BOOTSTRAP = ['https://223.5.5.5/dns-query', 'https://223.6.6.6/dns-query']
 REMOTE = ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query']
 # A distinct resolver destination lets Stash's native follow-rule route AI DNS
 # without Mihomo-only URL fragments or recursion through a resolver hostname.
 STASH_AI_DNS = ['https://8.8.8.8/dns-query', 'https://8.8.4.4/dns-query']
+STASH_TELEGRAM_IPS = ('9.9.9.10', '149.112.112.10')
+STASH_TELEGRAM_DNS = [f'https://{ip}/dns-query' for ip in STASH_TELEGRAM_IPS]
 # Only stable, self-owned origin addresses are pinned; CDN ingress remains dynamic.
 FEISHU = ['feishu.cn','feishucdn.com']
 # Exact login, console, and report hosts. SDK and tracking hosts have separate rules.
@@ -33,6 +36,10 @@ DOMESTIC_BUSINESS_HOSTS = [
     'lf3-ad-platform.byteadverts.com',
 ]
 LOCAL_DOH = 'https://223.6.6.6/dns-query'
+BACKUP_LOCAL_DOH = 'https://doh.pub/dns-query'
+DOMESTIC_RESOLVERS = (LOCAL_DOH, BACKUP_LOCAL_DOH)
+DOMESTIC_DOH_ROUTE = 'DOMAIN,doh.pub,DIRECT'
+STASH_TELEGRAM_DNS_RULES = tuple(f'IP-CIDR,{ip}/32,Telegram,no-resolve' for ip in STASH_TELEGRAM_IPS)
 # Remote-control signaling, relays and app-owned P2P must keep the local exit.
 REMOTE_CONTROL_DOMAINS = [
     'nrd.nie.163.com', 'uuyc.163.com', 'uuyc.webapp.163.com',
@@ -95,6 +102,34 @@ def guarded_rules(original, tailscale=None):
     return guards + [r for r in original if ','.join(r.split(',')[:2]) not in managed]
 
 
+def update_profile_policy(config, client):
+    """Apply app DNS and UDP policy while preserving other rendered settings."""
+    dns = config['dns']
+    policy = dns['nameserver-policy']
+    local = [u + ('#DIRECT' if client == 'clash' else '') for u in DOMESTIC_RESOLVERS]
+    for key in ('+.cn', 'rule-set:国内域名', *('+.' + d for d in FEISHU + REMOTE_CONTROL_DOMAINS)):
+        policy[key] = list(local)
+    if client == 'clash':
+        dns['direct-nameserver'] = list(local)
+        ai = [u + '#AI线路' for u in REMOTE]
+        telegram = [u + '#Telegram' for u in REMOTE]
+    else:
+        ai, telegram = STASH_AI_DNS, STASH_TELEGRAM_DNS
+    for host in AI_EXACT_DOMAINS:
+        policy[host] = list(ai)
+    rules = [DOMESTIC_DOH_ROUTE if rule == 'DOMAIN,doh.pub,日常线路' else rule
+             for rule in config['rules'] if rule not in STASH_TELEGRAM_DNS_RULES]
+    rules = telegram_rules(ai_rules(rules))
+    if 'DOMAIN-SUFFIX,telegram.org,Telegram' in rules:
+        for host in TELEGRAM_DOMAINS:
+            policy['+.' + host] = list(telegram)
+        if client == 'stash':
+            at = rules.index(DOMESTIC_DOH_ROUTE)
+            rules[at:at] = STASH_TELEGRAM_DNS_RULES
+    config['rules'] = protect_udp_fallback(rules)
+    return config
+
+
 def harden_config(original, client, hosts=None, tailscale=None):
     config = copy.deepcopy(original)
     config.setdefault('hosts', {}).update(host_map() if hosts is None else hosts)
@@ -102,7 +137,7 @@ def harden_config(original, client, hosts=None, tailscale=None):
     # avoid DNS so explicit app/domain policies remain first and DNS cannot loop.
     config['rules'] = guarded_rules([
         'RULE-SET,国内IP,DIRECT' if r == 'RULE-SET,国内IP,DIRECT,no-resolve' else r
-        for r in overseas_rules(ai_rules(config['rules']))], tailscale)
+        for r in overseas_rules(config['rules'])], tailscale)
     dns = config['dns']
     dns['default-nameserver'] = list(BOOTSTRAP)
     dns.pop('fallback', None)
@@ -120,9 +155,8 @@ def harden_config(original, client, hosts=None, tailscale=None):
         dns['proxy-server-nameserver-policy'] = {PUBLIC_NAME: [DNS+'#DIRECT']}
         dns.pop('direct-nameserver', None)
         dns.pop('direct-nameserver-follow-policy', None)
-        dns['nameserver-policy'] = {**{'+.'+d:[u+'#日常线路' for u in REMOTE] for d in ['googleapis.cn','xn--ngstr-lra8j.com']}, **{'+.'+d:[LOCAL_DOH+'#DIRECT'] for d in FEISHU}, '+.cn':[LOCAL_DOH+'#DIRECT'], 'rule-set:国内域名':[LOCAL_DOH+'#DIRECT']}
+        dns['nameserver-policy'] = {'+.'+d:[u+'#日常线路' for u in REMOTE] for d in ['googleapis.cn','xn--ngstr-lra8j.com']}
         dns['nameserver-policy'].update({'+.'+d:[u+'#AI线路' for u in REMOTE] for d in AI_DOMAINS})
-        dns['direct-nameserver']=[LOCAL_DOH+'#DIRECT']
         dns['direct-nameserver-follow-policy']=True
         dns['use-hosts'] = True
         tun = config.setdefault('tun', {})
@@ -132,7 +166,7 @@ def harden_config(original, client, hosts=None, tailscale=None):
         assert client == 'stash'
         dns['nameserver'] = list(REMOTE)
         dns['proxy-server-nameserver'] = list(BOOTSTRAP)
-        dns['nameserver-policy'] = {**{'+.'+d:list(REMOTE) for d in ['googleapis.cn','xn--ngstr-lra8j.com']}, **{'+.'+d:[LOCAL_DOH] for d in FEISHU}, '+.cn':[LOCAL_DOH], 'rule-set:国内域名':[LOCAL_DOH]}
+        dns['nameserver-policy'] = {'+.'+d:list(REMOTE) for d in ['googleapis.cn','xn--ngstr-lra8j.com']}
         dns['nameserver-policy'].update({'+.'+d:list(STASH_AI_DNS) for d in AI_DOMAINS})
         config['rules'] = [r.replace(',日常线路', ',AI线路') if r in
             ('IP-CIDR,8.8.8.8/32,日常线路,no-resolve', 'IP-CIDR,8.8.4.4/32,日常线路,no-resolve') else r
@@ -141,8 +175,6 @@ def harden_config(original, client, hosts=None, tailscale=None):
     dns['nameserver-policy'].update({'+.'+d: [u + ('#日常线路' if client == 'clash' else '') for u in REMOTE]
                                     for d in DIAGNOSTIC_DOMAINS + OVERSEAS_DOMAINS})
     dns['nameserver-policy'].update(console_dns(client, console_routes()))
-    dns['nameserver-policy'].update({'+.'+d: [LOCAL_DOH + ('#DIRECT' if client == 'clash' else '')]
-                                    for d in REMOTE_CONTROL_DOMAINS})
     if client == 'clash':
         dns['fake-ip-filter'] = list(dict.fromkeys(dns.get('fake-ip-filter', []) +
                                                  ['+.'+d for d in REMOTE_CONTROL_DOMAINS]))
@@ -154,7 +186,20 @@ def harden_config(original, client, hosts=None, tailscale=None):
             tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + TAILSCALE_CIDRS))
     merge_lan_dns(dns)
     config['rules'] = prioritize_lan_direct(config['rules'])
-    return config
+    return update_profile_policy(config, client)
+
+
+def update_shadowrocket_policy(content):
+    content, count = re.subn(r'^fallback-dns-server\s*=.*$',
+                             'fallback-dns-server = ' + BACKUP_LOCAL_DOH, content, flags=re.M)
+    if count != 1:
+        raise ValueError('Shadowrocket 备用 DNS 设置缺失或重复')
+    start = content.index('[Rule]\n') + len('[Rule]\n')
+    end = content.find('\n[', start)
+    end = len(content) if end < 0 else end
+    rules = [DOMESTIC_DOH_ROUTE if rule == 'DOMAIN,doh.pub,日常线路' else rule
+             for rule in content[start:end].split('\n')]
+    return content[:start] + '\n'.join(telegram_rules(ai_rules(rules))) + content[end:]
 
 
 def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
@@ -162,7 +207,7 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
     if tailscale:
         suffix=tailscale['magic_dns_suffix']
         node_hosts.update({suffix:'server:100.100.100.100', '*.'+suffix:'server:100.100.100.100'})
-    replacements = {'dns-server': LOCAL_DOH, 'fallback-dns-server': LOCAL_DOH,
+    replacements = {'dns-server': LOCAL_DOH,
                     'proxy-dns-server': ', '.join(BOOTSTRAP), 'dns-direct-system': 'false',
                     'use-local-host-item-for-proxy': 'true'}
     result = original
@@ -178,7 +223,7 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
     rules = [s for s in result[rule_start:rule_end].splitlines() if s.strip()]
     ads='DOMAIN-SET,'+ads_url+',REJECT' if ads_url else None
     rules=[r for r in rules if r != ads]
-    result = result[:rule_start] + '\n' + '\n'.join(guarded_rules(([ads] if ads else [])+overseas_rules(ai_rules(rules)), tailscale)) + '\n' + result[rule_end:]
+    result = result[:rule_start] + '\n' + '\n'.join(guarded_rules(([ads] if ads else [])+overseas_rules(rules), tailscale)) + '\n' + result[rule_end:]
     if tailscale:
         result=re.sub(r'^tun-excluded-routes\s*=\s*(.*)$',
                       lambda m:'tun-excluded-routes = '+', '.join(dict.fromkeys([s.strip() for s in m[1].split(',')]+TAILSCALE_CIDRS)),result,flags=re.M)
@@ -192,4 +237,4 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
         lines = [s for s in result[start:end].splitlines() if s.strip()
                  and s.split('=', 1)[0].strip() not in node_hosts]
         result = result[:start] + '\n' + ''.join(s + '\n' for s in lines) + host_section[len('[Host]\n'):] + result[end:]
-    return result
+    return update_shadowrocket_policy(result)

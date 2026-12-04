@@ -88,6 +88,7 @@ class AdMonitorTests(unittest.TestCase):
         limited = urllib.error.HTTPError(url, 403, 'limit', {'X-RateLimit-Remaining': '0',
                                                             'X-RateLimit-Reset': '1080'}, None)
         denied = urllib.error.HTTPError(url, 403, 'permission', {}, None)
+        self.addCleanup(denied.close)
         with patch.object(ad_rules.time, 'time', return_value=1000):
             self.assertEqual(ad_monitor.error_detail(limited)['retry_not_before'], 1080)
             self.assertNotIn('reason', ad_monitor.error_detail(denied))

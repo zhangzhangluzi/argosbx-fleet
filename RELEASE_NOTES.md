@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.64
+
+广告名单增加两个红果 LF 请求主机，随现有广告规则更新一起发布。回归验证两条规则按精确域名生效。
+
 # ArgoSBX Fleet v1.2.63
 
 补齐 Claude 控制台、文档及 Telegram 官方短链分流。FlClash、Stash 将这些域名的 DNS 查询交给对应策略。国内常用域名增加 DNSPod DoH，保留 AliDNS。

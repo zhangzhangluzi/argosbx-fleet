@@ -212,6 +212,14 @@ XHTTP 的客户端复用配置写在该入站的 `client.reuse-settings`，导�
 - Shadowrocket 仅对登记 Tailnet 的域名使用本地 MagicDNS，精确允许 `100.100.100.100:53`；其他明文 DNS 仍拦截。私有 IPv4/IPv6 走直连；需要设备已连接同一 Tailnet，不能把规则配置等同于建立了 Tailscale 隧道。
 - 订阅内核验证不能替代 iPhone Stash/Shadowrocket 的实际运行验收。
 
+## 订阅路径与来源健康
+
+美国协调机的订阅健康任务给公网、Caddy 和 Sub-Store 环回读回写同一批次号。比较 DNS、TCP、TLS、首字节、总耗时和配置内容。环回 Sub-Store 路径由原私有探针配置的 `substore_url` 指定，只允许本机 3001 的既有 Clash 输出。
+
+在持有原订阅权限的协调机可执行 `python3 -B /opt/argosbx-fleet/current/local_source.py stage`。它复用私有导出，通过 Caddy 回环和现有 TLS 路由取源，验证候选节点后只更新本机的来源 URL。核对原统一和各国家订阅、原 Caddy 进程与服务后执行 `commit`，读回异常执行 `recover`。暂存阶段有短期自动恢复，维持 Caddy 热加载。
+
+来源健康读取 `all`、`external-seven` 和国家订阅的真实成员。远程来源独立下载，记录节点数与最近成功时间。已有本地快照只核验内容，环回导出以响应给出的文件时间记录快照年龄。缺少可靠抓取时间的 Sub-Store 缓存年龄留空。广告更新状态和连续失败记录通过服务器日志及 `ad_monitor.py status` 查看。
+
 ## v1.2.10：完整订阅与 CF 发布检查
 统一文件、通用下载及每个国家的 Clash / 新旧 Stash 导出，逐项核对完整配置，包括分组成员与顺序、默认选择、测速间隔和懒加载；过滤旧版 Stash 不支持的节点后同步移除空国家组。国家 URI 仍校验原内容，原地址、协议及规则不变。规则目标、规则集、DNS 规则集和脚本快捷方式引用也必须存在。
 发布前读取 `argo` 服务及其真实进程。显式配置回环 `--metrics` 时，检查原生 `/ready`；服务停止或该检查失败会阻止发布，不重启连接器，不暴露 metrics 端口。旧安装未显式配置 metrics 时标明 `metrics-not-explicit`，仅确认进程运行，不把未知 readiness 当作已通过。当前三台部署已有回环 metrics，因此执行完整 readiness 检查。CF readiness 只证明连接器已连接边缘，不等同于端到端业务或长期稳定性。

@@ -1,4 +1,5 @@
 import http.server
+import base64
 import json
 import ssl
 import subprocess
@@ -127,6 +128,59 @@ class UpstreamHealthTests(unittest.TestCase):
             self.assertEqual(result['status'], 'stale')
             self.assertNotIn('fixture-secret', json.dumps(result))
             self.assertEqual(health.summary('../us', root), {'configured': False})
+
+    def test_published_membership_and_per_source_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = self.database(root)
+            doc = json.loads(database.read_text())
+            doc['subs'][0]['url'] = 'http://127.0.0.1:18086/argo-source/' + 'x' * 22
+            doc['subs'].append({'name': 'external-seven-de', 'source': 'local',
+                                'content': 'trojan://secret@test.example:443#demo'})
+            doc['collections'] = [
+                {'name': 'all', 'subscriptions': ['argo-us', 'argo-jp']},
+                {'name': 'shadowrocket-us', 'subscriptions': ['argo-us']},
+                {'name': 'external-seven', 'subscriptions': ['external-seven-de']},
+                {'name': 'server-check-candidate', 'subscriptions': ['other']},
+            ]
+            database.write_text(json.dumps(doc))
+
+            def check(source):
+                if source['name'] == 'external-seven-de':
+                    return health.check_source(source)
+                if source['kind'] == 'local-export':
+                    return {'name': source['name'], 'passed': True, 'nodes': 7, 'snapshot_at': 990}
+                return {'name': source['name'], 'passed': False, 'error_type': 'TimeoutError'}
+
+            first = health.run('us', database, root, now=1000, checker=check)
+            jp, us, snapshot = first['sources']
+            self.assertEqual(first['status'], 'degraded')
+            self.assertIsNone(jp['last_fresh_success'])
+            self.assertEqual(us['collections'], ['all', 'shadowrocket-us'])
+            self.assertEqual(us['snapshot_age_seconds'], 10)
+            self.assertIsNone(us['cache_age_seconds'])
+            self.assertEqual(snapshot['kind'], 'snapshot')
+            self.assertEqual(snapshot['nodes'], 1)
+            self.assertIsNone(snapshot['last_fresh_success'])
+
+            def retry(source):
+                self.assertEqual(source['name'], 'argo-jp')
+                return {'name': 'argo-jp', 'passed': True, 'nodes': 8}
+
+            recovered = health.run('us', database, root, now=1300, checker=retry)
+            self.assertEqual(recovered['status'], 'healthy')
+            self.assertEqual(recovered['sources'][0]['consecutive_failures'], 0)
+            self.assertEqual(recovered['sources'][1]['fresh_age_seconds'], 300)
+            self.assertNotIn('trojan://', (root / 'us.json').read_text())
+
+    def test_supported_serialized_sources_and_constrained_local_export(self):
+        links = b'trojan://key@example.test:443#one\nvless://uuid@example.test:443#two\n'
+        self.assertEqual(health.check_body(links), 2)
+        self.assertEqual(health.check_body(base64.b64encode(links)), 2)
+        with self.assertRaises(ValueError):
+            health.check_body(b'https://example.test/subscription')
+        for url in ('http://127.0.0.1:3001/private', 'http://example.test:18086/argo-source/' + 'x' * 22):
+            self.assertFalse(health.check_source({'name': 'argo-us', 'kind': 'local-export', 'url': url})['passed'])
 
     def test_invalid_instance_and_source_urls_do_not_leak(self):
         with tempfile.TemporaryDirectory() as directory:

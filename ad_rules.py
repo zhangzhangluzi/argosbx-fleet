@@ -1,8 +1,11 @@
 """Fetch and validate the two formats of one upstream ad-list revision."""
 import argparse
 import base64
+import binascii
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +15,6 @@ import time
 from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
-import urllib.error
 
 from storage import save
 
@@ -68,6 +70,26 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def github_rate_limit(error, now=None):
+    now = time.time() if now is None else now
+    if (error.code not in (403, 429)
+            or urlsplit(error.geturl()).hostname not in ('api.github.com', 'raw.githubusercontent.com')):
+        return {}
+    headers = error.headers or {}
+    retry = headers.get('Retry-After')
+    remaining = headers.get('X-RateLimit-Remaining')
+    if error.code == 403 and retry is None and remaining != '0':
+        return {}
+    try:
+        if retry is not None:
+            until = now + int(retry) if retry.isdecimal() else parsedate_to_datetime(retry).timestamp()
+        else:
+            until = int(headers['X-RateLimit-Reset']) if remaining == '0' else now + 60
+    except (KeyError, OverflowError, TypeError, ValueError):
+        until = now + 60
+    return {'reason': 'github-rate-limited', 'retry_not_before': max(int(now), math.ceil(until))}
+
+
 def get(url, accept):
     request = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': 'argosbx-fleet-rules'})
     for attempt in range(3):
@@ -76,7 +98,12 @@ def get(url, accept):
                 body = response.read(MAX_BYTES + 1)
             break
         except urllib.error.HTTPError as error:
+            limited = github_rate_limit(error)
             error.close()
+            delay = max(0, limited.get('retry_not_before', 0) - time.time())
+            # Let the scheduler retry a lengthy limit instead of sleeping past its deadline.
+            if limited and delay > 4:
+                raise
             if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
                 raise
             reason = 'HTTP-' + str(error.code)
@@ -84,8 +111,9 @@ def get(url, accept):
             if attempt == 2:
                 raise
             reason = 'network'
+            delay = 0
         print(json.dumps({'event': 'ad-fetch-retry', 'attempt': attempt + 1, 'reason': reason}), file=sys.stderr)
-        time.sleep(attempt + 1)
+        time.sleep(max(attempt + 1, delay))
     if not body or len(body) > MAX_BYTES:
         raise ValueError('广告名单为空或超出大小限制')
     return body
@@ -182,7 +210,10 @@ def validate(snapshot):
     for host in HONGGUO_PLAYBACK_SAMPLES:
         if matches(host, entries):
             raise ValueError('广告名单覆盖红果播放域名：' + host)
-    mrs = base64.b64decode(snapshot['mrs'], validate=True)
+    try:
+        mrs = base64.b64decode(snapshot['mrs'], validate=True)
+    except binascii.Error:
+        raise ValueError('广告快照的 MRS 文件校验失败') from None
     if len(mrs) > MAX_BYTES or not mrs.startswith(MRS_MAGIC) or sha(mrs) != snapshot['mrs_sha256']:
         raise ValueError('广告快照的 MRS 文件校验失败')
     return snapshot

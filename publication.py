@@ -46,7 +46,7 @@ def cleanup(path,j,config,request):
         j['temporary'].remove([kind,name] if [kind,name] in j['temporary'] else (kind,name))
         save(path,j)
 
-def recover(path,config,get,request,digest,owner=None):
+def recover(path,config,get,request,digest,owner=None,*,finish=True):
     if not path.exists():return {'recovered':False}
     j=json.loads(path.read_text())
     if owner is not None and j.get('owner')!=owner:raise ValueError('发布事务归属不符，拒绝恢复')
@@ -66,7 +66,8 @@ def recover(path,config,get,request,digest,owner=None):
         except Exception:failures.append(item['kind']+'/'+item['name'])
     if failures:raise RuntimeError('保留日志，以下对象需恢复核对：'+','.join(failures))
     cleanup(path,j,config,request)
-    path.unlink();return {'recovered':True}
+    if finish:path.unlink()
+    return {'recovered':True}
 
 def begin(path,config,digest,owner=None):
     if path.exists():raise ValueError('有未完成发布事务，请先执行 recover')

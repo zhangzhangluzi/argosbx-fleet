@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -29,3 +30,44 @@ class SubscriptionHealthTests(unittest.TestCase):
         with patch.object(subscription_health, 'check_profile'):
             with self.assertRaises(ValueError):
                 subscription_health.check_body(body, self.config['minimum_by_prefix'])
+
+    def test_batch_links_all_three_paths_and_preserves_loopback_http_semantics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, state = root / 'config.json', root / 'state.json'
+            config.write_text(json.dumps({**self.config,
+                'substore_url': 'http://127.0.0.1:3001/private-token/api/file/clash'}))
+            profile = b'proxies: [{name: JP-test}]\n'
+
+            def curl(args, **kwargs):
+                self.assertNotIn('private-token', repr(args))
+                body = profile + b'\n200 0 .01 .02 '
+                return subprocess.CompletedProcess([], 0, body + (b'0' if '=http' in args else b'.03') + b' .04 .05')
+
+            with patch.object(subscription_health, 'check_profile'), \
+                    patch.object(subscription_health.subprocess, 'run', side_effect=curl):
+                self.assertEqual(subscription_health.main(config, state), 0)
+            recorded = json.loads(state.read_text())
+            self.assertEqual([x['path'] for x in recorded['observations']], ['public', 'caddy-origin', 'sub-store'])
+            self.assertEqual({x['batch'] for x in recorded['observations']}, {recorded['batch']})
+            self.assertTrue(recorded['profile_consistent'])
+            self.assertNotIn('private-token', state.read_text())
+
+            with patch.object(subscription_health, 'measure', side_effect=lambda c, path, batch: {
+                    'passed': True, 'profile_sha256': path, 'batch': batch}):
+                self.assertEqual(subscription_health.main(config, state, force=True), 1)
+            self.assertFalse(json.loads(state.read_text())['profile_consistent'])
+
+    def test_timeout_phase_and_loopback_credential_validation(self):
+        for status, detail, stage in ((6, '0 0 0 0 5', 'dns'),
+                                      (28, '0 0 0 0 5', 'dns_or_connect'),
+                                      (28, '.1 0 0 0 5', 'connect'),
+                                      (28, '.1 .2 .3 0 12', 'first_byte')):
+            response = subprocess.CompletedProcess([], status, ('\n000 0 ' + detail).encode())
+            with patch.object(subscription_health.subprocess, 'run', return_value=response):
+                self.assertEqual(subscription_health.measure(self.config, 'public')['stage'], stage)
+        for url in ('http://example.com:3001/private/api/file/clash',
+                    'http://127.0.0.1:3001/private/api/subs',
+                    'http://127.0.0.1:3001/private/api/file/clash?fake=1'):
+            with self.assertRaises(ValueError):
+                subscription_health.backend_url(url)

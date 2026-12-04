@@ -97,7 +97,11 @@ def check_asset(settings, snapshot):
     url = ad_rules.asset_url(asset_config(settings), snapshot)
     address = urlsplit(url)
     origin = f'{address.hostname}:{address.port or 443}:127.0.0.1'
-    body = subprocess.check_output(['curl', '-fsS', '--max-time', '12', '--resolve', origin, url], timeout=14)
+    try:
+        body = subprocess.check_output(['curl', '-fsS', '--max-time', '12', '--resolve', origin, url], timeout=14,
+                                       stderr=subprocess.DEVNULL)
+    except subprocess.SubprocessError:
+        raise ValueError('Caddy 广告 MRS 下载失败') from None
     if ad_rules.sha(body) != snapshot['mrs_sha256']:
         raise ValueError('Caddy 返回的广告 MRS 校验失败')
 

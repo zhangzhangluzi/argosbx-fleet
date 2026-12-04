@@ -6,6 +6,7 @@ OnFailure=argosbx-ad-alert@%n.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ad_monitor.py run
+ExecStopPost=/usr/bin/python3 -B /opt/argosbx-fleet/current/ad_monitor.py finish
 TimeoutStartSec=240
 UMask=0077
 NoNewPrivileges=true

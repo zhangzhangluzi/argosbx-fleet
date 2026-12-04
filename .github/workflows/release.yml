@@ -7,7 +7,24 @@ on:
 permissions:
   contents: read
 jobs:
+  validation:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      reuse: ${{ steps.find.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: find
+        run: python3 -B ci_validation.py
+        env:
+          GH_TOKEN: ${{ github.token }}
   check:
+    needs: validation
+    if: ${{ !cancelled() && (needs.validation.result == 'skipped' || (needs.validation.result == 'success' && needs.validation.outputs.reuse == 'false')) }}
     strategy:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
@@ -39,14 +56,26 @@ jobs:
           sudo python3 -B tests/native_ad_setup.py
           sudo python3 -B tests/native_upstream_health.py
   release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: check
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.validation.result == 'success' && (needs.check.result == 'success' || (needs.check.result == 'skipped' && needs.validation.outputs.reuse == 'true')) }}
+    needs: [validation, check]
+    concurrency:
+      group: fleet-release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 release.py dist
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "ArgoSBX Fleet $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+      - name: Publish verified release assets
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --json tagName >/dev/null 2>&1; then
+            existing="$(mktemp -d)"
+            gh release download "$GITHUB_REF_NAME" --dir "$existing" --pattern SHA256SUMS --pattern 'argosbx-fleet-*.tar.gz'
+            cmp dist/SHA256SUMS "$existing/SHA256SUMS"
+            (cd "$existing" && sha256sum --strict -c SHA256SUMS)
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "ArgoSBX Fleet $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

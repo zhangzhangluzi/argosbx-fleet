@@ -25,8 +25,11 @@ MRS_MAGIC = bytes.fromhex('28b52ffd')
 REF = r'[0-9a-f]{40}'
 MANAGED_SNAPSHOT = '@sub-store'
 STATE_FILE = 'fleet-ad-state'
-# Exact ad-delivery and SDK hosts selected from AWAvenue Only.Ads v1.7.8.
-EXTRA_ADS = ('ads-video-al.xhscdn.com', 'ads-video-qc.xhscdn.com', 'adsdk.vivo.com.cn')
+# Exact ad-delivery and SDK hosts selected from AWAvenue Only.Ads.
+EXTRA_ADS = (
+    'ads-video-al.xhscdn.com', 'ads-video-qc.xhscdn.com', 'adsdk.vivo.com.cn',
+    'ads3-normal-lf.zijieapi.com', 'ads5-normal-lf.zijieapi.com',
+)
 BLOCK_SAMPLES = ('ms.applovin.com', 'probe.r.applovin.com', 'googleads.g.doubleclick.net',
                  'www.google-analytics.com', 'pixel.facebook.com', 'analytics.tiktok.com',
                  'api.appsflyersdk.com', *EXTRA_ADS)

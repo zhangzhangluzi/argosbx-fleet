@@ -84,6 +84,22 @@ class AdRefreshTests(unittest.TestCase):
             ad_rules.refresh(before, 'mihomo')
             compile_rules.assert_not_called()
 
+    def test_refresh_adds_exact_hongguo_lf_hosts(self):
+        lf = {'ads3-normal-lf.zijieapi.com', 'ads5-normal-lf.zijieapi.com'}
+        upstream = ('.applovin.com\n.doubleclick.net\n.google-analytics.com\n'
+                    'pixel.facebook.com\nanalytics.tiktok.com\napi.appsflyersdk.com\n')
+        previous = set(upstream.splitlines()).union(set(ad_rules.EXTRA_ADS) - lf)
+        with patch.object(ad_rules, 'upstream_domains', return_value=('1' * 40, upstream)), \
+                patch.object(ad_rules, 'compile_snapshot') as compile_rules:
+            ad_rules.refresh({'domains': '\n'.join(sorted(previous)) + '\n'}, 'mihomo')
+        compile_rules.assert_called_once()
+        entries = set(compile_rules.call_args.args[1].splitlines())
+        self.assertEqual(entries - previous, lf)
+        self.assertEqual(previous - entries, set())
+        for host in ('ads3-normal-lq.zijieapi.com', 'sample.ads3-normal-lf.zijieapi.com',
+                     'api5-normal-lf.fqnovel.com'):
+            self.assertFalse(ad_rules.matches(host, entries), host)
+
     def test_failed_readback_restores_both_scopes_and_active_state(self):
         api = {'subscription': {'backend_url': 'http://127.0.0.1:3001/fixture'}}
         names = [prefix + fmt for prefix in ad_delivery.PREFIXES for fmt in ad_delivery.FORMATS]

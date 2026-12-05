@@ -215,101 +215,179 @@ def geo_finish(restore=False, journal=GEO_JOURNAL):
     return ad_finish(restore=restore, journal=journal)
 
 
-def lkg_render(text):
-    start, end = '# BEGIN FLEET SUB LKG', '# END FLEET SUB LKG'
-    if text.count(start) != text.count(end) or text.count(start) > 1:
-        raise ValueError('静态兜底缓存标记异常')
-    auth = re.search(r'(?m)^\s*@ti_unified path_regexp ti_unified (.+)$', text)
-    marker = '# END TI UNIFIED SUBSCRIPTION'
-    if not auth or text.count(marker) != 1:
-        raise ValueError('未找到统一订阅认证规则或作用域')
-    block = (
-        f'{start}\n'
-        'handle_errors {\n'
-        ' @lkg_gateway expression `{err.status_code} in [502, 503, 504]`\n'
-        ' handle @lkg_gateway {\n'
-        f'  @lkg_auth path_regexp lkg_auth {auth.group(1).strip()}\n'
-        '  handle @lkg_auth {\n'
-        '   header Cache-Control "no-store"\n'
-        '   header X-Subscription-Fallback "lkg-cache"\n'
-        '   root * /srv/argosbx/sub-lkg\n'
-        '   @lkg_sr_cfg query format=shadowrocket-config\n'
-        '   handle @lkg_sr_cfg {\n'
-        '    header Content-Type "text/plain; charset=utf-8"\n'
-        '    rewrite * /shadowrocket-config.conf\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_country expression `{query.format}.matches("^shadowrocket-[a-z]{2}$")`\n'
-        '   handle @lkg_country {\n'
-        '    header Content-Type "text/plain; charset=utf-8"\n'
-        '    rewrite * /{query.format}.txt\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_sr_q query format=shadowrocket\n'
-        '   handle @lkg_sr_q {\n'
-        '    header Content-Type "text/plain; charset=utf-8"\n'
-        '    rewrite * /shadowrocket.txt\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_sr_ua {\n'
-        '    not query format=*\n'
-        '    header_regexp lkg_sr_ua User-Agent (?i)shadowrocket\n'
-        '   }\n'
-        '   handle @lkg_sr_ua {\n'
-        '    header Content-Type "text/plain; charset=utf-8"\n'
-        '    rewrite * /shadowrocket.txt\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_stash_legacy_q {\n'
-        '    query format=stash\n'
-        r'    header_regexp lkg_stash_old_q User-Agent (?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)' + '\n'
-        '   }\n'
-        '   handle @lkg_stash_legacy_q {\n'
-        '    header Content-Type "application/yaml; charset=utf-8"\n'
-        '    rewrite * /stash-legacy.yaml\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_stash_q query format=stash\n'
-        '   handle @lkg_stash_q {\n'
-        '    header Content-Type "application/yaml; charset=utf-8"\n'
-        '    rewrite * /stash-modern.yaml\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_stash_legacy_ua {\n'
-        '    not query format=*\n'
-        r'    header_regexp lkg_stash_old_ua User-Agent (?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)' + '\n'
-        '   }\n'
-        '   handle @lkg_stash_legacy_ua {\n'
-        '    header Content-Type "application/yaml; charset=utf-8"\n'
-        '    rewrite * /stash-legacy.yaml\n'
-        '    file_server\n'
-        '   }\n'
-        '   @lkg_stash_ua {\n'
-        '    not query format=*\n'
-        '    header_regexp lkg_stash_ua User-Agent (?i)stash\n'
-        '   }\n'
-        '   handle @lkg_stash_ua {\n'
-        '    header Content-Type "application/yaml; charset=utf-8"\n'
-        '    rewrite * /stash-modern.yaml\n'
-        '    file_server\n'
-        '   }\n'
-        '   handle {\n'
-        '    header Content-Type "application/yaml; charset=utf-8"\n'
-        '    rewrite * /clash.yaml\n'
-        '    file_server\n'
-        '   }\n'
-        '  }\n'
-        ' }\n'
-        '}\n'
-        f'{end}\n'
+LKG_PROXY_ERRORS = '''(fleet_lkg_upstream_errors) {
+ @fleet_lkg_upstream_error status 5xx
+ handle_response @fleet_lkg_upstream_error {
+  @fleet_lkg_admitted {
+   method GET HEAD
+   expression `{http.vars.fleet_lkg_scope} in ["unified", "raw"]`
+  }
+  route {
+   error @fleet_lkg_admitted 503
+   copy_response
+  }
+ }
+}
+'''
+LKG_START = '# BEGIN FLEET SUB LKG'
+LKG_END = '# END FLEET SUB LKG'
+LKG_LEGACY_STASH = (
+    r'(?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|'
+    r'\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|'
+    r'\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)'
+)
+
+
+def lkg_admission(block):
+    admission = ' vars fleet_lkg_scope unified\n vars fleet_lkg_format {query.format}\n'
+    opening = 'handle @ti_unified {\n'
+    if block.count(opening) != 1:
+        raise ValueError('无法确认统一订阅认证路由')
+    if block.count(admission) == 1:
+        return block
+    block = block.replace(opening, opening + admission, 1)
+
+    def proxy(match):
+        indent, upstream, expanded = match.groups()
+        directive = f'{indent}reverse_proxy {upstream.strip()} {{\n'
+        directive += f'{indent} import fleet_lkg_upstream_errors'
+        return directive if expanded else directive + f'\n{indent}}}'
+
+    block, count = re.subn(r'(?m)^([ \t]*)reverse_proxy ([^{}\n]+?)[ \t]*(\{)?[ \t]*$', proxy, block)
+    if not count:
+        raise ValueError('无法确认统一订阅上游代理')
+    return block
+
+
+def lkg_routes(raw_path):
+    scope = '{http.vars.fleet_lkg_scope}'
+    fmt = '{http.vars.fleet_lkg_format}'
+    agent = '{http.request.header.User-Agent}'
+    legacy = f'{agent}.matches({json.dumps(LKG_LEGACY_STASH)})'
+    stash = f'{agent}.matches("(?i)stash")'
+    clash = f'{agent}.matches("(?i)(flclash|clash|mihomo)")'
+    phone = f'{agent}.matches("(?i)shadowrocket")'
+    auto = f'{scope} == "unified" && {fmt} in ["", "auto"]'
+    raw_auto = f'{scope} == "raw" && {fmt} == ""'
+    choices = (
+        ('clash', f'({auto}) || ({scope} == "unified" && {fmt} == "clash")'
+                  f' || ({raw_auto} && {clash}) || ({scope} == "raw" && {fmt}.matches("(?i)^clash(meta)?$"))',
+         'clash.yaml'),
+        ('phone', f'({auto} && !{clash} && {phone}) || ({scope} == "unified" && {fmt} == "shadowrocket")'
+                  f' || ({scope} == "raw" && {fmt}.matches("(?i)^uri$"))', 'shadowrocket.txt'),
+        ('policy', f'{scope} == "unified" && {fmt} == "shadowrocket-config"', 'shadowrocket-config.conf'),
+        ('country', f'{scope} == "unified" && {fmt}.matches("^shadowrocket-[a-z][a-z]$")', f'{fmt}.txt'),
+        ('stash', f'(({auto} || {raw_auto}) && {stash}) || ({scope} == "unified" && {fmt} == "stash")'
+                  f' || ({scope} == "raw" && {fmt}.matches("(?i)^stash$"))', 'stash-modern.yaml'),
     )
-    if start in text:
-        a = text.index(start)
-        b = text.index(end, a) + len(end)
-        if b < len(text) and text[b] == '\n':
-            b += 1
-        return text[:a] + block + text[b:]
-    return text.replace(marker + '\n', marker + '\n' + block, 1)
+    lines = [LKG_START]
+    if raw_path:
+        if not re.fullmatch(r'/[A-Za-z0-9_-]{20,}/download/collection/all', raw_path):
+            raise ValueError('原 Sub-Store 下载地址不符合独立私有路由')
+        lines += [
+            f'handle {raw_path} {{',
+            ' encode gzip',
+            ' header Cache-Control "no-store"',
+            ' header Referrer-Policy "no-referrer"',
+            ' vars fleet_lkg_scope raw',
+            ' vars fleet_lkg_format {query.target}',
+            ' reverse_proxy 127.0.0.1:3001 {',
+            '  import fleet_lkg_upstream_errors',
+            ' }',
+            '}',
+        ]
+    lines += ['handle_errors 5xx {', ' route {']
+    for name, condition, asset in choices:
+        lines += [
+            f'  @lkg_{name} expression ' + chr(96) + condition + chr(96),
+            f'  vars @lkg_{name} fleet_lkg_file {asset}',
+        ]
+        if name == 'stash':
+            lines += [
+                '  @lkg_stash_legacy expression ' + chr(96) + f'({condition}) && {legacy}' + chr(96),
+                '  vars @lkg_stash_legacy fleet_lkg_file stash-legacy.yaml',
+            ]
+    asset = '{http.vars.fleet_lkg_file}'
+    fname = r'^(clash\.yaml|stash-(legacy|modern)\.yaml|shadowrocket(-config\.conf|(-[a-z][a-z])?\.txt))$'
+    lines += [
+        '  @lkg_cached {',
+        '   method GET HEAD',
+        '   expression ' + chr(96) + f'{asset}.matches({json.dumps(fname)})' + chr(96),
+        '   file {',
+        f'    root {LKG_ROOT}',
+        f'    try_files /{asset}',
+        '   }',
+        '  }',
+        '  handle @lkg_cached {',
+        f'   root * {LKG_ROOT}',
+        '   header {',
+        '    Cache-Control "private, no-store"',
+        '    Vary "User-Agent, Accept-Encoding"',
+        '    X-Content-Type-Options nosniff',
+        '    X-Subscription-Fallback lkg-cache',
+        '    Profile-Update-Interval 3',
+        '   }',
+        '   @lkg_yaml expression ' + chr(96) + f'{asset}.endsWith(".yaml")' + chr(96),
+        '   header @lkg_yaml Content-Type "application/yaml; charset=utf-8"',
+        '   @lkg_plain expression ' + chr(96) + f'!{asset}.endsWith(".yaml")' + chr(96),
+        '   header @lkg_plain Content-Type "text/plain; charset=utf-8"',
+        f'   rewrite * /{asset}',
+        '   file_server {',
+        '    status 200',
+        '   }',
+        '  }',
+        '  handle {',
+        '   respond "" {err.status_code}',
+        '  }',
+        ' }',
+        '}',
+        LKG_END,
+    ]
+    return '\n'.join(lines) + '\n'
+
+
+def lkg_render(text, *, raw_path=None):
+    if text.count(LKG_START) != text.count(LKG_END) or text.count(LKG_START) > 1:
+        raise ValueError('静态兜底缓存标记异常')
+    if LKG_START in text:
+        left, right = text.index(LKG_START), text.index(LKG_END)
+        if right < left:
+            raise ValueError('静态兜底缓存标记异常')
+        text = text[:left] + text[right + len(LKG_END) + 1:]
+    start, end = '# BEGIN TI UNIFIED SUBSCRIPTION\n', '# END TI UNIFIED SUBSCRIPTION\n'
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError('未找到唯一的统一订阅作用域')
+    begin = text.index(start) + len(start)
+    finish = text.index(end, begin)
+    old = text[begin:finish]
+    if not re.search(r'(?m)^\s*@ti_unified path_regexp ti_unified \S', old):
+        raise ValueError('未找到统一订阅认证规则')
+    rendered = text[:begin] + lkg_admission(old) + end
+    if raw_path:
+        # The exact download handler must precede the imported admin wildcard.
+        includes = list(re.finditer(r'(?m)^[ \t]*import (?:\S*/)?argosbx\.caddy[ \t]*$', text[:begin]))
+        if len(includes) != 1:
+            raise ValueError('无法确认 Sub-Store 管理通配路由的导入位置')
+        point = includes[0].start()
+        rendered = rendered[:point] + lkg_routes(raw_path) + rendered[point:]
+    else:
+        rendered += lkg_routes(raw_path)
+    rendered += text[finish + len(end):]
+    if '(fleet_lkg_upstream_errors) {' not in text:
+        match = re.match(r'\s*\{[^\n]*\n.*?^\}\n', rendered, flags=re.M | re.S)
+        point = match.end() if match else 0
+        rendered = rendered[:point] + LKG_PROXY_ERRORS + rendered[point:]
+    return rendered
+
+
+def lkg_raw_path(path):
+    imported = path.with_name('argosbx.caddy')
+    if not imported.exists():
+        return None
+    raw = re.findall(r'(?m)^\s*@substore_raw_download path (\S+)\s*$', imported.read_text())
+    if len(raw) > 1:
+        raise ValueError('发现多个 Sub-Store 私有下载地址')
+    return raw[0] if raw else None
 
 
 def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL):
@@ -317,10 +395,10 @@ def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL):
         raise ValueError('订阅缓存兜底路由有待恢复事务')
     LKG_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     before = path.read_text()
-    after = lkg_render(before)
+    after = lkg_render(before, raw_path=lkg_raw_path(path))
     if before == after:
         return {'changed': False}
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.caddy') as candidate:
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.caddy', dir=path.parent) as candidate:
         candidate.write(after)
         candidate.flush()
         subprocess.run(['/usr/local/bin/caddy', 'validate', '--config', candidate.name, '--adapter', 'caddyfile'],

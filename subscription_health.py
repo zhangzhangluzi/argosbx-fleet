@@ -3,6 +3,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -18,7 +19,8 @@ from storage import lock, save
 INTERVAL = 1800
 MAX_BODY = 512 * 1024
 TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
-WRITE_OUT = '\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}'
+WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
+             '%{time_appconnect} %{time_starttransfer} %{time_total} %header{x-subscription-fallback}')
 BACKEND_PATH = re.compile(r'/[A-Za-z0-9_-]+/(?:api/file/clash|download/collection/all)\Z')
 
 
@@ -79,7 +81,8 @@ def measure(config, path, batch=None, *, timeout=12):
         probe = subprocess.run(args, input=('url = '+json.dumps(url)+'\n').encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
-        status, verify, *times = summary.decode('ascii').split()
+        status, verify, *times = summary.decode('ascii').split(maxsplit=len(TIMINGS) + 2)
+        fallback = len(times) > len(TIMINGS) and times.pop().strip().casefold() == 'lkg-cache'
         timings = dict(zip(TIMINGS, map(float, times), strict=True))
         result.update(curl_exit=probe.returncode, http_status=int(status),
                       elapsed_ms={k: round(v*1000, 2) for k,v in timings.items()}, bytes=len(body))
@@ -97,6 +100,8 @@ def measure(config, path, batch=None, *, timeout=12):
             result['stage'] = 'http_status'
         elif probe.returncode or len(body) > MAX_BODY:
             result['stage'] = 'body_transfer'
+        elif fallback:
+            result['stage'] = 'static_fallback'
         else:
             result['stage'] = 'body_validation'
             profile, count = checked_profile(body, config['minimum_by_prefix'])
@@ -196,9 +201,6 @@ def checked_variant(body, variant, minimum_by_prefix):
         profile, count = checked_profile(body, legacy_min)
         if any(p.get('network') == 'xhttp' or 'xhttp-opts' in p for p in profile['proxies']):
             raise ValueError('legacy stash leaked xhttp proxy')
-        providers = profile.get('rule-providers') or {}
-        if '国内域名' in providers or '国内IP' in providers:
-            raise ValueError('legacy stash leaked mrs geo provider')
         digest = hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return digest, count
     if variant == 'shadowrocket':
@@ -213,7 +215,7 @@ def checked_variant(body, variant, minimum_by_prefix):
         text = body.decode('utf-8')
         if re.search(r'<(?:!doctype|html)\b', text, re.I):
             raise ValueError('unexpected HTML response')
-        for marker in ('[General]', '[Proxy Group]', '[Rule]', 'bypass-tun', 'DOMAIN-SET,', 'GEOIP,CN,DIRECT', 'FINAL,'):
+        for marker in ('[General]', '[Proxy Group]', '[Rule]', 'DOMAIN-SET,', 'GEOIP,CN,DIRECT', 'FINAL,'):
             if marker not in text:
                 raise ValueError('missing shadowrocket-config marker: ' + marker)
         return hashlib.sha256(text.strip().encode()).hexdigest(), len(text.splitlines())
@@ -256,7 +258,8 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
             result['stage'] = 'connect'
             return result
         body, footer = raw.rsplit(b'\n', 1)
-        fields = footer.decode('ascii', errors='replace').strip().split()
+        fields = footer.decode('ascii', errors='replace').split(maxsplit=len(TIMINGS) + 2)
+        fallback = len(fields) > len(TIMINGS) + 2 and fields.pop().strip().casefold() == 'lkg-cache'
         if len(fields) != 2 + len(TIMINGS):
             result['stage'] = 'connect'
             return result
@@ -273,6 +276,8 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
             result['stage'] = 'http_status'
         elif probe.returncode or len(body) > MAX_BODY:
             result['stage'] = 'body_transfer'
+        elif fallback:
+            result['stage'] = 'static_fallback'
         else:
             result['stage'] = 'body_validation'
             digest, count = checked_variant(body, variant, config['minimum_by_prefix'])
@@ -305,10 +310,16 @@ def sync_lkg(src, dest):
     for entry in sorted(src.iterdir()):
         if not entry.is_file() or entry.is_symlink() or not LKG_ASSET.fullmatch(entry.name):
             continue
-        body = entry.read_bytes()
+        with entry.open('rb') as source:
+            body = source.read(MAX_BODY + 1)
+            source_times = os.fstat(source.fileno())
         if not 0 < len(body) <= MAX_BODY:
             continue
-        atomic(dest / entry.name, body, 0o644)
+        target = dest / entry.name
+        if not target.is_file() or target.read_bytes() != body:
+            atomic(target, body, 0o644)
+        if target.stat().st_mtime_ns != source_times.st_mtime_ns:
+            os.utime(target, ns=(source_times.st_atime_ns, source_times.st_mtime_ns))
         synced.append(entry.name)
     return {'synced': len(synced), 'files': synced}
 

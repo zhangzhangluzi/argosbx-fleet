@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.69
+
+统一订阅在上游返回 5xx 或连接失败时，可由原认证路径返回最后一份已校验快照。既有健康检查支持刷新旧版 Stash、Shadowrocket 策略和国家订阅，缓存回退不会被误记为成功刷新。
+
 # ArgoSBX Fleet v1.2.68
 
 修复显式旧版 Stash（3.4/3.5 与 Mac 4.2 以下）拉取原统一订阅时携带 XHTTP 导致加载失败的问题，同时保持新版及无版本号请求完整节点。新增 Caddy 同源自建国内域名、国内 IP MRS 与 ChinaMax DOMAIN-SET 托管（含三版滚动与恢复），放宽标准规则源与 Shadowrocket 配置的同源校验，避免海外单源拉取超时。

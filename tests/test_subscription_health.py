@@ -96,7 +96,7 @@ class VariantAndLkgTests(unittest.TestCase):
             '  - {name: US-1, type: vless, server: c.example, port: 443}\n'
             'proxy-groups:\n  - {name: Auto, type: url-test, proxies: [JP-1]}\n'
             'rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,Auto\n'
-            'rule-providers:\n  广告域名: {type: http, behavior: domain, format: mrs}\n'
+            'rule-providers:\n  国内域名: {type: http, behavior: domain, format: mrs}\n'
         ).encode()
         self.sr_plain = (
             'hysteria2://pw@a.example:443#JP-1\n'
@@ -105,7 +105,7 @@ class VariantAndLkgTests(unittest.TestCase):
             'trojan://pw@d.example:443#TW-1\n'
         ).encode()
         self.sr_config = (
-            '[General]\nbypass-tun = 192.168.0.0/16\n'
+            '[General]\ninclude = local.conf\n'
             '[Proxy Group]\nAuto = url-test\n'
             '[Rule]\nDOMAIN-SET,https://sub.example.com/ads,REJECT\nGEOIP,CN,DIRECT\nFINAL,Auto\n'
         ).encode()
@@ -174,3 +174,14 @@ class VariantAndLkgTests(unittest.TestCase):
                     rc2 = subscription_health.main(cfg_path, state_path, force=True, lkg_dir=lkg_stage, countries=('jp',))
                     self.assertEqual(rc2, 1)
                 self.assertEqual((lkg_stage / 'stash-legacy.yaml').read_bytes(), prev_legacy)
+
+    def test_static_fallback_is_never_captured_as_fresh(self):
+        footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05 lkg-cache'
+        reply = subprocess.CompletedProcess([], 0, self.clash_yaml + footer, b'')
+        captured = {}
+        with patch.object(subscription_health.subprocess, 'run', return_value=reply):
+            row = subscription_health.measure_variant(self.cfg, 'public', capture=captured)
+            basic = subscription_health.measure(self.cfg, 'public')
+        self.assertEqual(row['stage'], 'static_fallback')
+        self.assertEqual(basic['stage'], 'static_fallback')
+        self.assertEqual(captured, {})

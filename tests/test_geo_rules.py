@@ -223,12 +223,15 @@ class GeoRulesTests(unittest.TestCase):
     def test_caddy_geo_and_lkg_render(self):
         base = (
             'sub.example.com:8443 {\n'
+            ' import /etc/caddy-sub/argosbx.caddy\n'
             ' # BEGIN FLEET AD RULES\n'
             ' handle /rules/ad/* { file_server }\n'
             ' # END FLEET AD RULES\n'
             ' # BEGIN TI UNIFIED SUBSCRIPTION\n'
             ' @ti_unified path_regexp ti_unified ^/s/SECRET_TOKEN_1234567890$\n'
-            ' handle @ti_unified { reverse_proxy 127.0.0.1:3001 }\n'
+            ' handle @ti_unified {\n'
+            '  reverse_proxy 127.0.0.1:3001\n'
+            ' }\n'
             ' # END TI UNIFIED SUBSCRIPTION\n'
             '}\n'
         )
@@ -237,16 +240,17 @@ class GeoRulesTests(unittest.TestCase):
         self.assertEqual(country_routes.geo_render(geo), geo)
 
         lkg = country_routes.lkg_render(geo)
-        self.assertIn('@lkg_auth path_regexp lkg_auth ^/s/SECRET_TOKEN_1234567890$', lkg)
-        self.assertIn('X-Subscription-Fallback "lkg-cache"', lkg)
-        self.assertIn('/stash-legacy.yaml', lkg)
-        self.assertIn('/stash-modern.yaml', lkg)
-        self.assertIn('/shadowrocket-config.conf', lkg)
-        self.assertIn('/{query.format}.txt', lkg)
+        self.assertIn('@ti_unified path_regexp ti_unified ^/s/SECRET_TOKEN_1234567890$', lkg)
+        self.assertIn('vars fleet_lkg_format {query.format}', lkg)
+        self.assertIn('import fleet_lkg_upstream_errors', lkg)
+        self.assertIn('X-Subscription-Fallback lkg-cache', lkg)
+        self.assertIn('status 200', lkg)
+        self.assertIn('fleet_lkg_file stash-legacy.yaml', lkg)
+        self.assertIn('fleet_lkg_file stash-modern.yaml', lkg)
+        self.assertIn('fleet_lkg_file shadowrocket-config.conf', lkg)
+        self.assertIn('fleet_lkg_file {http.vars.fleet_lkg_format}.txt', lkg)
         # Ensure Stash legacy regex matches legacy UAs and NOT Stash/3.6.0.
-        regex_match = re.search(r'header_regexp lkg_stash_old_q User-Agent (\S+)', lkg)
-        self.assertIsNotNone(regex_match)
-        pat = re.compile(regex_match.group(1).removeprefix('(?i)'), re.I)
+        pat = re.compile(country_routes.LKG_LEGACY_STASH)
         self.assertTrue(pat.search('Stash/3.4.0 CFNetwork'))
         self.assertTrue(pat.search('Stash/3.5.0'))
         self.assertTrue(pat.search('StashMac/4.2.0'))
@@ -255,6 +259,11 @@ class GeoRulesTests(unittest.TestCase):
         self.assertIsNone(pat.search('StashMac/4.3.0'))
         # Replacing an existing LKG block stays idempotent.
         self.assertEqual(country_routes.lkg_render(lkg), lkg)
+        raw = '/PRIVATE_DOWNLOAD_TOKEN_1234567890/download/collection/all'
+        with_raw = country_routes.lkg_render(geo, raw_path=raw)
+        self.assertIn('handle ' + raw + ' {', with_raw)
+        self.assertLess(with_raw.index('handle ' + raw), with_raw.index('import /etc/caddy-sub/argosbx.caddy'))
+        self.assertEqual(country_routes.lkg_render(with_raw, raw_path=raw), with_raw)
 
 
 if __name__ == '__main__':

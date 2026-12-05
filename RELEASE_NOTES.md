@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.71
+
+广告规则编译流程新增抖音／字节共享静态资源与核心接口误杀剔除（`.sf3-ttcdn-tos.pstatp.com`、`.i.snssdk.com`、`.bds.snssdk.com`），并在快照校验加入对应保护样本，防止上游日更回弹继续误拦抖音表情包；同步修复 `ad_setup` 检测模板单元 `@.` 属性时的 systemd 查询参数。
+
 # ArgoSBX Fleet v1.2.70
 
 AliDNS 的精确域名 `dns.alidns.com` 与两个引导 IP 一起直连，完整订阅与独立规则转换的策略一致。

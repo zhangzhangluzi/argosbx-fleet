@@ -146,3 +146,29 @@ class AdRefreshTests(unittest.TestCase):
                 ad_delivery.publish({'external_ads_url': 'fixture'}, api, {}, {}, {}, original[ad_rules.STATE_FILE])
             self.assertEqual(live, original)
             self.assertFalse(ad_delivery.JOURNAL.exists())
+
+    def test_refresh_and_setup_exclude_douyin_shared_cdn_and_api_shards(self):
+        base_rules = ('.applovin.com\n.doubleclick.net\n.google-analytics.com\n'
+                      'pixel.facebook.com\nanalytics.tiktok.com\napi.appsflyersdk.com\n')
+        upstream = (base_rules + '.sf3-ttcdn-tos.pstatp.com\n.i.snssdk.com\n.bds.snssdk.com\n'
+                    '.extlog.snssdk.com\np3-ad-sign.byteimg.com\n')
+        previous = {'domains': base_rules + '\n'.join(ad_rules.EXTRA_ADS) + '\n.sf3-ttcdn-tos.pstatp.com\n'}
+        with patch.object(ad_rules, 'upstream_domains', return_value=('1' * 40, upstream)), \
+                patch.object(ad_rules, 'compile_snapshot',
+                             side_effect=lambda rev, text, _m: ad_rules.snapshot(rev, text, ad_rules.MRS_MAGIC)):
+            snap = ad_rules.refresh(previous, 'mihomo')
+        entries = set(snap['domains'].splitlines())
+        for host in ad_rules.DOUYIN_RESOURCE_SAMPLES:
+            self.assertFalse(ad_rules.matches(host, entries), host)
+        for keep in ('extlog.snssdk.com', 'p3-ad-sign.byteimg.com', 'ms.applovin.com'):
+            self.assertTrue(ad_rules.matches(keep, entries), keep)
+        for bad in ('sf3-ttcdn-tos.pstatp.com', '.pstatp.com', 'i.snssdk.com', '.snssdk.com', '.bds.snssdk.com'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '广告名单覆盖(?:红果|抖音)'):
+                ad_rules.snapshot('1' * 40, bad + '\n', ad_rules.MRS_MAGIC)
+        with patch.object(ad_rules, 'upstream_domains', return_value=('1' * 40, upstream)), \
+                patch.object(ad_rules, 'compile_snapshot',
+                             side_effect=lambda rev, text, _m: ad_rules.snapshot(rev, text, ad_rules.MRS_MAGIC)):
+            import ad_setup
+            setup_snap = ad_setup.candidate_snapshot('mihomo')
+        for host in ad_rules.DOUYIN_RESOURCE_SAMPLES:
+            self.assertFalse(ad_rules.matches(host, set(setup_snap['domains'].splitlines())), host)

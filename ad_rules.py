@@ -46,6 +46,17 @@ HONGGUO_PLAYBACK_SAMPLES = (
     'v5-reading-video.qznovelvod.com', 'v6-reading-video.qznovelvod.com',
     'v5-reading-video.fqnovelvod.com', 'qznovelvod.com', 'fqnovelvod.com',
 )
+# Shared ByteDance static/API CDN shards over-blocked upstream (break Douyin emojis/stickers & API calls).
+EXCLUDE_ADS = (
+    '.sf3-ttcdn-tos.pstatp.com', 'sf3-ttcdn-tos.pstatp.com',
+    '.i.snssdk.com', 'i.snssdk.com',
+    '.bds.snssdk.com', 'bds.snssdk.com',
+)
+DOUYIN_RESOURCE_SAMPLES = (
+    'sf3-ttcdn-tos.pstatp.com',
+    'i.snssdk.com',
+    'bds.snssdk.com',
+)
 BLOCK_SAMPLES = ('ms.applovin.com', 'probe.r.applovin.com', 'googleads.g.doubleclick.net',
                  'www.google-analytics.com', 'pixel.facebook.com', 'analytics.tiktok.com',
                  'api.appsflyersdk.com', *EXTRA_ADS)
@@ -182,10 +193,15 @@ def compile_snapshot(revision, domains, mihomo):
         return snapshot(revision, domains, target.read_bytes())
 
 
+def build_entries(domains_text):
+    entries = set(domains_text.splitlines()) - set(EXCLUDE_ADS)
+    entries.update(host for host in EXTRA_ADS if not matches(host, entries))
+    return entries
+
+
 def refresh(previous, mihomo):
     revision, text = upstream_domains()
-    entries = set(text.splitlines())
-    entries.update(host for host in EXTRA_ADS if not matches(host, entries))
+    entries = build_entries(text)
     if not all(matches(host, entries) for host in BLOCK_SAMPLES):
         raise ValueError('广告名单缺少关键拦截样本，保留当前版本')
     old = set(previous['domains'].splitlines())
@@ -210,6 +226,9 @@ def validate(snapshot):
     for host in HONGGUO_PLAYBACK_SAMPLES:
         if matches(host, entries):
             raise ValueError('广告名单覆盖红果播放域名：' + host)
+    for host in DOUYIN_RESOURCE_SAMPLES:
+        if matches(host, entries):
+            raise ValueError('广告名单覆盖抖音静态或接口域名：' + host)
     try:
         mrs = base64.b64decode(snapshot['mrs'], validate=True)
     except binascii.Error:

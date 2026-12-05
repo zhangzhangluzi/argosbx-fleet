@@ -163,8 +163,7 @@ def initial_settings(spec):
 
 def candidate_snapshot(compiler):
     revision, domains = ad_rules.upstream_domains()
-    entries = set(domains.splitlines())
-    entries.update(host for host in ad_rules.EXTRA_ADS if not ad_rules.matches(host, entries))
+    entries = ad_rules.build_entries(domains)
     if not all(ad_rules.matches(host, entries) for host in ad_rules.BLOCK_SAMPLES):
         raise ValueError('上游广告名单未通过拦截样本检查')
     return ad_rules.compile_snapshot(revision, '\n'.join(sorted(entries)) + '\n', compiler)
@@ -195,7 +194,8 @@ def install_units():
                 raise ValueError('广告定时任务有自定义修改，保留原文件')
         before[name] = (old, path.stat().st_mode & 0o777 if old is not None else 0o644)
     for name in UNITS:
-        result = subprocess.run(['systemctl', 'show', name, '-p', 'DropInPaths', '--value'],
+        unit_query = name.replace('@.', '@probe.') if '@.' in name else name
+        result = subprocess.run(['systemctl', 'show', unit_query, '-p', 'DropInPaths', '--value'],
                                 text=True, capture_output=True)
         if result.returncode and before[name][0] is not None:
             raise ValueError('无法确认现有广告定时任务')

@@ -4,7 +4,7 @@ AI_DOMAINS = ('chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com'
 AI_EXACT_DOMAINS = ('platform.claude.com', 'docs.claude.com')
 TELEGRAM_DOMAINS = ('telegram.org', 't.me', 'telegram.me', 'telegra.ph', 'telesco.pe', 'telegram.dog')
 
-DIAGNOSTIC_DOMAINS = ['browserleaks.com', 'dnsleaktest.com', 'ipleak.net']
+DIAGNOSTIC_DOMAINS = ['browserleaks.com', 'dnsleaktest.com', 'ipleak.net', 'whoami.akamai.net']
 # Small explicit fast path, after purpose/ad rules and before resolving IP rules.
 # Do not capture shared CDNs or all Microsoft/Apple domains.
 OVERSEAS_DOMAINS = ['google.com', 'youtube.com', 'youtu.be', 'ytimg.com',

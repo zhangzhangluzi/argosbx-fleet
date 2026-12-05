@@ -82,7 +82,7 @@ class CertificateTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory();cls.root=Path(cls.tmp.name)
         for name in ('one','two'):
-            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(cls.root/(name+'.key')),'-out',str(cls.root/(name+'.crt')),'-days','3','-subj','/CN=tls.example.com'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',str(cls.root/(name+'.key')),'-out',str(cls.root/(name+'.crt')),'-days','3','-subj','/CN=tls.example.com','-addext','subjectAltName=DNS:tls.example.com'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     @classmethod
     def tearDownClass(cls):cls.tmp.cleanup()
     def state(self):return {'protocols':{'hy2':{'enabled':True,'certificate':'tls','sni':'tls.example.com'}},'certificates':{'tls':{'certificate_file':str(self.root/'one.crt'),'key_file':str(self.root/'one.key')}}}

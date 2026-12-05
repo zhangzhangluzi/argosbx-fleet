@@ -115,3 +115,15 @@ class RuleOptimizationTests(unittest.TestCase):
         for host in AI_EXACT_DOMAINS:
             self.assertLess(text.index(ads), text.index(f'DOMAIN,{host},AI线路\n'))
         self.assertLess(text.index('DOMAIN-SUFFIX,telegram.dog,Telegram'), text.index('GEOIP,CN,DIRECT'))
+        self.assertIn('ff02::c/128', text)
+
+    def test_bootstrap_ips_direct_and_whoami_diagnostic_proxy(self):
+        self.assertIn('whoami.akamai.net', DIAGNOSTIC_DOMAINS)
+        for client in ('clash', 'stash'):
+            profile = self.profile(client)
+            rules = profile['rules']
+            for ip in policy.BOOTSTRAP_IPS:
+                self.assertIn(f'IP-CIDR,{ip}/32,DIRECT,no-resolve', rules)
+                self.assertNotIn(f'IP-CIDR,{ip}/32,日常线路,no-resolve', rules)
+            self.assertIn('DOMAIN-SUFFIX,whoami.akamai.net,日常线路', rules)
+            self.assertLess(rules.index('DOMAIN-SUFFIX,whoami.akamai.net,日常线路'), rules.index('RULE-SET,国内域名,DIRECT'))

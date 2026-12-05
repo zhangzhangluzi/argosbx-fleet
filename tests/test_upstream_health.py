@@ -246,6 +246,23 @@ class UpstreamHealthTests(unittest.TestCase):
                 server.server_close()
                 thread.join(5)
 
+    def test_snapshot_metadata_timestamp_reports_snapshot_age(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / 'sub-store.json'
+            database.write_text(json.dumps({
+                'subs': [
+                    {'name': 'gcp-proxy', 'source': 'local', 'content': 'vless://id@example.org:443#tokyo-1',
+                     'updatedAt': 1_700_000_000_000},
+                ],
+                'collections': [{'name': 'all', 'subscriptions': ['gcp-proxy']}],
+            }))
+            result = health.run('us', database, root, now=1_700_000_060)
+            self.assertEqual(result['status'], 'healthy')
+            self.assertEqual(result['sources'][0]['kind'], 'snapshot')
+            self.assertEqual(result['sources'][0]['snapshot_at'], 1_700_000_000.0)
+            self.assertEqual(result['sources'][0]['snapshot_age_seconds'], 60)
+
 
 if __name__ == '__main__':
     unittest.main()

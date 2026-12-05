@@ -34,8 +34,8 @@ class AdConsoleTests(unittest.TestCase):
             base['proxy-groups'] = [{'name': '去广告', 'type': 'select', 'proxies': ['开启去广告', '关闭去广告']}]
             value = self.dns.harden_config(base, client, hosts={})
             for host in self.dns.DOMESTIC_BUSINESS_HOSTS:
-                self.assertEqual(value['dns']['nameserver-policy'][host],
-                                 [self.dns.LOCAL_DOH + ('#DIRECT' if client == 'clash' else '')])
+                expected = [url + ('#DIRECT' if client == 'clash' else '') for url in self.dns.DOMESTIC_RESOLVERS]
+                self.assertEqual(value['dns']['nameserver-policy'][host], expected)
             for host in self.dns.BUSINESS_CONSOLES:
                 self.assertIn('1.1.1.1', value['dns']['nameserver-policy'][host][0])
             self.assertEqual(value['proxy-groups'], base['proxy-groups'])

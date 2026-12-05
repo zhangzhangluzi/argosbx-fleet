@@ -108,12 +108,218 @@ def measure(config, path, batch=None, *, timeout=12):
     return result
 
 
-def main(config_path, state, force=False):
+import base64
+import urllib.parse
+import yaml
+from storage import atomic
+
+VARIANT_DEFS = {
+    'clash': ('format=clash', 'FlClash/0.9.1', 'clash.yaml'),
+    'stash': ('format=stash', 'Stash/3.6.0', 'stash-modern.yaml'),
+    'stash-modern': ('format=stash', 'Stash/3.6.0', 'stash-modern.yaml'),
+    'stash-legacy': ('format=stash', 'Stash/3.4.0', 'stash-legacy.yaml'),
+    'shadowrocket': ('format=shadowrocket', 'Shadowrocket/2140', 'shadowrocket.txt'),
+    'shadowrocket-config': ('format=shadowrocket-config', 'Shadowrocket/2140', 'shadowrocket-config.conf'),
+}
+COUNTRY_VARIANT = re.compile(r'shadowrocket-([a-z]{2})\Z')
+URI_LINE = re.compile(r'(?:vless|vmess|ss|ssr|trojan|hysteria2?|hy2|tuic|anytls|wireguard|socks5?)://\S+\Z', re.I)
+LKG_ASSET = re.compile(r'(?:(?:clash|stash-modern|stash-legacy)\.yaml|shadowrocket\.txt|shadowrocket-config\.conf|shadowrocket-[a-z]{2}\.txt)\Z')
+
+
+def variant_spec(variant):
+    if variant in VARIANT_DEFS:
+        return VARIANT_DEFS[variant]
+    match = COUNTRY_VARIANT.fullmatch(variant)
+    if match:
+        return f'format={variant}', 'Shadowrocket/2140', f'{variant}.txt'
+    raise ValueError('unsupported subscription variant: ' + str(variant))
+
+
+def variant_url(url, variant):
+    query, _, _ = variant_spec(variant)
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ''))
+
+
+def substore_variant_url(base_clash_url, variant):
+    match = BACKEND_PATH.search(urllib.parse.urlsplit(base_clash_url).path)
+    if not match:
+        raise ValueError('invalid substore url')
+    prefix = base_clash_url[:base_clash_url.index('/api/') if '/api/' in base_clash_url else base_clash_url.index('/download/')]
+    if variant in ('clash', 'shadowrocket-config'):
+        return f'{prefix}/api/file/{variant}'
+    if variant in ('stash', 'stash-modern', 'stash-legacy'):
+        return f'{prefix}/api/file/stash'
+    if variant == 'shadowrocket':
+        return f'{prefix}/download/collection/all?target=URI'
+    variant_spec(variant)
+    return f'{prefix}/download/collection/{variant}?target=URI'
+
+
+def decode_uri_lines(body):
+    if not 0 < len(body) <= MAX_BODY:
+        raise ValueError('invalid subscription body size')
+    text = body.decode('utf-8').strip()
+    if not text or re.search(r'<(?:!doctype|html)\b', text, re.I):
+        raise ValueError('unexpected HTML response')
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not all(URI_LINE.fullmatch(line) for line in lines):
+        padded = text + '=' * (-len(text) % 4)
+        decoded = base64.b64decode(padded, validate=True).decode('utf-8').strip()
+        lines = [line.strip() for line in decoded.splitlines() if line.strip()]
+    if not lines or not all(URI_LINE.fullmatch(line) for line in lines):
+        raise ValueError('invalid proxy URI line')
+    names = []
+    for line in lines:
+        name = ''
+        if '#' in line:
+            name = urllib.parse.unquote(line.split('#', 1)[1].strip())
+        elif line.lower().startswith('vmess://'):
+            raw_b64 = line[8:] + '=' * (-len(line[8:]) % 4)
+            try:
+                name = str(json.loads(base64.b64decode(raw_b64)).get('ps', ''))
+            except Exception:
+                name = ''
+        names.append(name)
+    return lines, names
+
+
+def checked_variant(body, variant, minimum_by_prefix):
+    if variant in ('clash', 'stash', 'stash-modern'):
+        profile, count = checked_profile(body, minimum_by_prefix)
+        if not profile.get('rule-providers'):
+            raise ValueError('missing rule-providers')
+        digest = hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return digest, count
+    if variant == 'stash-legacy':
+        legacy_min = {k: max(1, v - 1) for k, v in minimum_by_prefix.items()}
+        profile, count = checked_profile(body, legacy_min)
+        if any(p.get('network') == 'xhttp' or 'xhttp-opts' in p for p in profile['proxies']):
+            raise ValueError('legacy stash leaked xhttp proxy')
+        providers = profile.get('rule-providers') or {}
+        if '国内域名' in providers or '国内IP' in providers:
+            raise ValueError('legacy stash leaked mrs geo provider')
+        digest = hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        return digest, count
+    if variant == 'shadowrocket':
+        lines, names = decode_uri_lines(body)
+        for prefix, minimum in minimum_by_prefix.items():
+            if sum(1 for n in names if n.startswith(prefix)) < minimum:
+                raise ValueError('missing nodes for prefix ' + prefix)
+        return hashlib.sha256('\n'.join(lines).encode()).hexdigest(), len(lines)
+    if variant == 'shadowrocket-config':
+        if not 0 < len(body) <= MAX_BODY:
+            raise ValueError('invalid shadowrocket-config size')
+        text = body.decode('utf-8')
+        if re.search(r'<(?:!doctype|html)\b', text, re.I):
+            raise ValueError('unexpected HTML response')
+        for marker in ('[General]', '[Proxy Group]', '[Rule]', 'bypass-tun', 'DOMAIN-SET,', 'GEOIP,CN,DIRECT', 'FINAL,'):
+            if marker not in text:
+                raise ValueError('missing shadowrocket-config marker: ' + marker)
+        return hashlib.sha256(text.strip().encode()).hexdigest(), len(text.splitlines())
+    match = COUNTRY_VARIANT.fullmatch(variant)
+    if match:
+        lines, names = decode_uri_lines(body)
+        cc_prefix = match.group(1).upper() + '-'
+        if not any(n.upper().startswith(cc_prefix) for n in names):
+            raise ValueError('missing country nodes for ' + variant)
+        return hashlib.sha256('\n'.join(lines).encode()).hexdigest(), len(lines)
+    raise ValueError('unsupported subscription variant')
+
+
+def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, capture=None, override_url=None):
+    batch = batch or uuid.uuid4().hex
+    _, ua, lkg_name = variant_spec(variant)
+    target = (variant_url(override_url, variant) if override_url else
+              (substore_variant_url(config['substore_url'], variant)
+               if path == 'sub-store' else variant_url(config['url'], variant)))
+    local = path in ('caddy-origin', 'sub-store')
+    result = {
+        'time_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'observer': config['observer'], 'path': path, 'variant': variant,
+        'passed': False, 'stage': 'curl', 'batch': batch,
+    }
+    cmd = ['curl', '-sS', '--max-redirs', '0', '--connect-timeout', str(min(5, timeout)),
+           '--max-time', str(timeout), '-A', ua, '-H', 'Cache-Control: no-cache',
+           '-H', 'Accept-Encoding: identity', '-w', WRITE_OUT]
+    if path == 'caddy-origin':
+        parts = urllib.parse.urlsplit(target)
+        host = parts.hostname
+        port = parts.port or 443
+        cmd.extend(['--resolve', f'{host}:{port}:127.0.0.1'])
+    cmd.append(target)
+    try:
+        probe = subprocess.run(cmd, capture_output=True, timeout=timeout + 2)
+        result['curl_exit'] = probe.returncode
+        raw = probe.stdout
+        if not raw or b'\n' not in raw:
+            result['stage'] = 'connect'
+            return result
+        body, footer = raw.rsplit(b'\n', 1)
+        fields = footer.decode('ascii', errors='replace').strip().split()
+        if len(fields) != 2 + len(TIMINGS):
+            result['stage'] = 'connect'
+            return result
+        status, verify = int(fields[0]), int(fields[1])
+        timings = {name: round(float(val) * 1000, 1) for name, val in zip(TIMINGS, fields[2:])}
+        result.update(http_status=status, elapsed_ms=timings, bytes=len(body))
+        if not timings['tcp']:
+            result['stage'] = 'connect'
+        elif not local and (not timings['tls'] or verify != 0):
+            result['stage'] = 'tls'
+        elif not timings['first_byte']:
+            result['stage'] = 'first_byte'
+        elif status != 200:
+            result['stage'] = 'http_status'
+        elif probe.returncode or len(body) > MAX_BODY:
+            result['stage'] = 'body_transfer'
+        else:
+            result['stage'] = 'body_validation'
+            digest, count = checked_variant(body, variant, config['minimum_by_prefix'])
+            if capture is not None:
+                capture[lkg_name] = body
+            result.update(stage='complete', passed=True, nodes=count, profile_sha256=digest)
+    except Exception as error:
+        result['error_type'] = type(error).__name__
+    return result
+
+
+def stage_lkg(lkg_dir, captured):
+    root = Path(lkg_dir)
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    written = []
+    for name, body in captured.items():
+        if not LKG_ASSET.fullmatch(name):
+            raise ValueError('invalid LKG filename: ' + name)
+        atomic(root / name, body, 0o644)
+        written.append(name)
+    return written
+
+
+def sync_lkg(src, dest):
+    src, dest = Path(src), Path(dest)
+    if not src.exists():
+        return {'synced': 0, 'files': []}
+    dest.mkdir(mode=0o755, parents=True, exist_ok=True)
+    synced = []
+    for entry in sorted(src.iterdir()):
+        if not entry.is_file() or entry.is_symlink() or not LKG_ASSET.fullmatch(entry.name):
+            continue
+        body = entry.read_bytes()
+        if not 0 < len(body) <= MAX_BODY:
+            continue
+        atomic(dest / entry.name, body, 0o644)
+        synced.append(entry.name)
+    return {'synced': len(synced), 'files': synced}
+
+
+def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_matrix=False, direct_url=None):
     try:
         config = read_config(config_path)
+        lkg_missing = bool(lkg_dir) and (not Path(lkg_dir).exists() or not any(Path(lkg_dir).iterdir()))
         with lock(state.with_suffix('.lock')):
             now = time.time()
-            if state.exists() and not force:
+            if state.exists() and not force and not lkg_missing:
                 last = json.loads(state.read_text())['last_started']
                 if 0 <= now-last < INTERVAL:
                     return 0
@@ -127,10 +333,29 @@ def main(config_path, state, force=False):
             results = [measure(config, path, batch) for path in paths]
             successful = all(item['passed'] for item in results)
             consistent = len({r['profile_sha256'] for r in results}) == 1 if successful and len(results)>1 else None
-            summary = {'batch': batch, 'passed': successful and consistent is not False,
-                       'profile_consistent': consistent}
-            save(state, {'last_started': now, **summary, 'observations': results})
-        for result in results:
+            variants = []
+            captured = {}
+            if probe_matrix or lkg_dir:
+                ordered = ['clash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config'] + [
+                    f'shadowrocket-{c}' for c in countries
+                ]
+                for fmt in ordered:
+                    obs = measure_variant(config, 'public', batch, variant=fmt, capture=captured)
+                    variants.append(obs)
+                    if direct_url:
+                        d_obs = measure_variant(config, 'direct-origin', batch, variant=fmt, override_url=direct_url)
+                        variants.append(d_obs)
+                if lkg_dir and captured:
+                    stage_lkg(lkg_dir, captured)
+            variants_ok = all(item['passed'] for item in variants)
+            summary = {'batch': batch, 'passed': successful and consistent is not False and variants_ok,
+                       'profile_consistent': consistent,
+                       'variants_passed': variants_ok if variants else None}
+            payload = {'last_started': now, **summary, 'observations': results}
+            if variants:
+                payload['variants'] = variants
+            save(state, payload)
+        for result in results + variants:
             print(json.dumps(result, separators=(',', ':')))
         print(json.dumps({'event': 'subscription-health-batch', **summary}))
         return 0 if summary['passed'] else 1
@@ -141,8 +366,20 @@ def main(config_path, state, force=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('config', type=Path)
-    parser.add_argument('state', type=Path)
+    parser.add_argument('config', type=Path, nargs='?')
+    parser.add_argument('state', type=Path, nargs='?')
     parser.add_argument('--force', action='store_true')
+    parser.add_argument('--probe-matrix', action='store_true')
+    parser.add_argument('--lkg-dir', type=Path, default=None)
+    parser.add_argument('--countries', default='')
+    parser.add_argument('--direct-url', default=None)
+    parser.add_argument('--sync-lkg', nargs=2, type=Path, metavar=('SRC', 'DEST'))
     args = parser.parse_args()
-    raise SystemExit(main(args.config, args.state, force=args.force))
+    if args.sync_lkg:
+        print(json.dumps(sync_lkg(args.sync_lkg[0], args.sync_lkg[1]), separators=(',', ':')))
+        raise SystemExit(0)
+    if args.config is None or args.state is None:
+        parser.error('config and state are required unless --sync-lkg is used')
+    countries = [c.strip().lower() for c in args.countries.split(',') if c.strip()]
+    raise SystemExit(main(args.config, args.state, force=args.force, lkg_dir=args.lkg_dir,
+                          countries=countries, probe_matrix=args.probe_matrix, direct_url=args.direct_url))

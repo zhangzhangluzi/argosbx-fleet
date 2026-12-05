@@ -1,6 +1,7 @@
 [Unit]
 Description=Check the original unified subscription from this VPS
 After=network-online.target
+OnFailure=argosbx-ad-alert@%n.service
 
 [Service]
 Type=oneshot
@@ -9,9 +10,11 @@ LoadCredential=subscription.json:/etc/argosbx-fleet/subscription-health.json
 StateDirectory=argosbx-subscription-health
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/subscription_health.py %d/subscription.json /var/lib/argosbx-subscription-health/last.json
+ReadWritePaths=-/srv/argosbx/sub-lkg
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/subscription_health.py %d/subscription.json /var/lib/argosbx-subscription-health/last.json --probe-matrix --lkg-dir /var/lib/argosbx-subscription-health/lkg --countries jp,us,tw
+ExecStartPost=+/usr/bin/python3 -B /opt/argosbx-fleet/current/subscription_health.py --sync-lkg /var/lib/argosbx-subscription-health/lkg /srv/argosbx/sub-lkg
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 NoNewPrivileges=yes
-TimeoutStartSec=45
+TimeoutStartSec=90

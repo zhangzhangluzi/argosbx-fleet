@@ -13,7 +13,7 @@ const expected = [
   ['dns-direct','DIRECT','IP-CIDR,223.6.6.6/32,'],
   ['dns-proxy-1','日常线路','DOMAIN,dns.alidns.com,'],
   ['google-dns','AI线路','IP-CIDR,8.8.8.8/32,'],
-  ['dns-proxy-2','日常线路','IP-CIDR,223.5.5.5/32,'],
+  ['dns-proxy-2','日常线路','IP-CIDR,119.29.29.29/32,'],
   ['telegram','Telegram','DOMAIN-SUFFIX,telegram.org,'],
   ['ads','去广告','RULE-SET,广告域名,'],
   ['lan','DIRECT','IP-CIDR,127.0.0.0/8,'],
@@ -130,11 +130,15 @@ function buildStandardProvider(input) {
       throw new Error('当前规则集格式已变化');
     }
     const url = provider.url;
+    const geoKind = part === 'china-ip' ? 'cn-ip' : 'cn-domain';
+    const geoPrefix = allowedAdOrigin + '/rules/geo/';
     const valid = part === 'ads'
       ? typeof url === 'string' && url.startsWith(allowedAdOrigin+'/rules/ad/ads-') &&
         /^ads-[0-9a-f]{64}\.mrs$/.test(url.slice((allowedAdOrigin+'/rules/ad/').length))
-      : url === 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/'+
-        (part === 'china-ip' ? 'geoip/cn.mrs' : 'geosite/cn.mrs');
+      : (url === 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/'+
+         (part === 'china-ip' ? 'geoip/cn.mrs' : 'geosite/cn.mrs') ||
+         (typeof url === 'string' && url.startsWith(geoPrefix) &&
+          new RegExp(`^${geoKind}-[0-9a-f]{64}\\.mrs$`).test(url.slice(geoPrefix.length))));
     if (!valid) throw new Error('当前规则集地址不符合安全范围');
     input.$options._res = {status:302, headers:{Location:url, 'Cache-Control':'private, no-store'}};
     input.$content = '';

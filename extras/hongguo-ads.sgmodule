@@ -1,0 +1,10 @@
+#!name=Hongguo Shared CDN Ad Rewrite (Opt-In)
+#!desc=Optional MITM/URL-Rewrite module for verified Hongguo shared CDN ad endpoints only. Install manually on device if needed.
+
+[URL Rewrite]
+^https:\/\/is\.snssdk\.com\/api\/ad\/union\/sdk\/get_ads\b - reject
+^https:\/\/[^\/]+\.pstatp\.com\/.*[?&]from=ad(?:&|$) - reject
+^https:\/\/[^\/]+\.byteimg\.com\/.*ad-app-package - reject
+
+[MITM]
+hostname = %APPEND% is.snssdk.com, *.pstatp.com, *.byteimg.com

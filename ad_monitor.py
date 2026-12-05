@@ -11,6 +11,7 @@ import urllib.error
 
 import ad_delivery
 import ad_rules
+import geo_rules
 import standard_rule_source
 from storage import lock, save
 
@@ -115,6 +116,8 @@ def run(*, verify_only=False, status_path=None, lock_path=None):
             settings = ad_delivery.read_config(ad_delivery.CONFIG)
             phase = 'ad-rules'
             result = ad_delivery.refresh(settings, verify_only=verify_only, progress=set_phase)
+            phase = 'geo-rules'
+            geo = geo_rules.refresh_if_configured(settings, verify_only=verify_only)
             phase = 'standard-rules'
             standard = standard_rule_source.refresh_if_configured(verify=verify_only)
         except Exception as error:
@@ -122,9 +125,10 @@ def run(*, verify_only=False, status_path=None, lock_path=None):
                 record_failure(status_path, previous, started, phase, error_detail(error), invocation)
             raise
         if verify_only:
-            return {'verified': True, 'ad': result, 'standard': standard}
+            return {'verified': True, 'ad': result, 'geo': geo, 'standard': standard}
         state = {'last_attempt': started, 'last_success': timestamp(), 'result': 'success', 'consecutive_failures': 0,
-                 'domains': result['domains'], 'changed': result['changed'],
+                 'domains': result['domains'], 'changed': result['changed'] or bool(geo.get('changed')),
+                 'geo_configured': geo.get('configured', False),
                  'standard_configured': standard.get('configured', False)}
         if invocation:
             state['invocation_id'] = invocation
@@ -133,9 +137,91 @@ def run(*, verify_only=False, status_path=None, lock_path=None):
         return state
 
 
+ALERT_CONFIG = Path('/etc/argosbx-fleet/alert-webhook.json')
+ALERT_STATE = Path('/var/lib/argosbx-ad-refresh/alert-state.json')
+ALERT_COOLDOWN = 1800
+SAFE_HOST = re.compile(r'[A-Za-z0-9_.-]{1,40}\Z')
+SAFE_UNIT = re.compile(r'[A-Za-z0-9_.@-]{1,96}\Z')
+
+
+def read_alert_config(path=ALERT_CONFIG):
+    if not path.exists():
+        return None
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError('告警配置无效')
+    kind = raw.get('type')
+    label = raw.get('host_label', 'fleet')
+    if not isinstance(label, str) or not SAFE_HOST.fullmatch(label):
+        raise ValueError('告警主机标签无效')
+    if kind == 'telegram':
+        token = raw.get('bot_token')
+        chat = raw.get('chat_id')
+        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+            raise ValueError('Telegram token 无效')
+        if type(chat) not in (int, str) or isinstance(chat, bool) or not str(chat).strip():
+            raise ValueError('Telegram chat_id 无效')
+        return {'type': 'telegram', 'bot_token': token, 'chat_id': str(chat).strip(), 'host_label': label}
+    if kind == 'webhook':
+        url = raw.get('url')
+        if not isinstance(url, str) or not url.startswith('https://') or any(c.isspace() for c in url):
+            raise ValueError('Webhook 须为 HTTPS 地址')
+        return {'type': 'webhook', 'url': url, 'host_label': label}
+    raise ValueError('未知告警通道类型')
+
+
+def send_alert(unit, *, config_path=ALERT_CONFIG, state_path=ALERT_STATE, status_path=STATUS,
+               cooldown=ALERT_COOLDOWN, now=None, opener=None):
+    import urllib.request
+    if not isinstance(unit, str) or not SAFE_UNIT.fullmatch(unit):
+        raise ValueError('告警单元名称无效')
+    cfg = read_alert_config(config_path)
+    if cfg is None:
+        return {'configured': False, 'sent': False, 'unit': unit}
+    now = time.time() if now is None else now
+    state_path = Path(state_path)
+    with lock(state_path.with_suffix('.lock')):
+        state = json.loads(state_path.read_text()) if state_path.exists() else {}
+        if not isinstance(state, dict):
+            state = {}
+        last = state.get(unit)
+        if type(last) in (int, float) and 0 <= now - last < cooldown:
+            return {'configured': True, 'sent': False, 'throttled': True, 'unit': unit}
+        detail = ''
+        if unit.startswith('argosbx-ad-refresh') and Path(status_path).exists():
+            try:
+                cur = json.loads(Path(status_path).read_text())
+                if cur.get('error_type'):
+                    detail = f" phase={cur.get('phase', 'unknown')} error={cur['error_type']}"
+            except Exception:
+                detail = ''
+        message = f"[ArgoSBX Alert] host={cfg['host_label']} unit={unit} utc={timestamp()}{detail}"
+        if cfg['type'] == 'telegram':
+            endpoint = f"https://api.telegram.org/bot{cfg['bot_token']}/sendMessage"
+            payload = {'chat_id': cfg['chat_id'], 'text': message, 'disable_web_page_preview': True}
+        else:
+            endpoint = cfg['url']
+            payload = {'text': message, 'content': message, 'unit': unit, 'host': cfg['host_label'], 'utc': timestamp()}
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={'Content-Type': 'application/json', 'User-Agent': 'ArgoSBX-Fleet/1.0'},
+            method='POST',
+        )
+        call = opener or urllib.request.urlopen
+        with call(req, timeout=10) as resp:
+            code = getattr(resp, 'status', 200)
+        if not 200 <= int(code) < 300:
+            raise RuntimeError('告警通知返回异常状态码')
+        state[unit] = now
+        save(state_path, state)
+        return {'configured': True, 'sent': True, 'unit': unit}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='广告规则更新与本机状态')
-    parser.add_argument('action', choices=('run', 'verify', 'status', 'finish'))
+    parser.add_argument('action', choices=('run', 'verify', 'status', 'finish', 'alert'))
+    parser.add_argument('unit', nargs='?', default='unknown')
     args = parser.parse_args()
     try:
         if args.action == 'status':
@@ -144,6 +230,8 @@ if __name__ == '__main__':
             print(json.dumps(run(verify_only=True), ensure_ascii=False))
         elif args.action == 'finish':
             finish()
+        elif args.action == 'alert':
+            print(json.dumps(send_alert(args.unit), ensure_ascii=False))
         else:
             run()
     except Exception as error:

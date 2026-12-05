@@ -30,3 +30,23 @@ class PairedHealthTests(unittest.TestCase):
         rows = [{'path':path,'batch':'old','observer':'us'} for path in paired.PATHS]
         with patch.object(paired,'measure'), patch.object(paired,'receive',return_value=rows), self.assertRaises(ValueError):
             paired.collect(Mock(),{'url':'https://test.example/s/synthetic-private-alias'},6)
+
+    def test_collect_supports_non_clash_variants(self):
+        import io
+        class FakePeer:
+            def __init__(self):
+                self.stdin = io.StringIO()
+
+        peer = FakePeer()
+        mac = {'url': 'https://sub.example.com:8443/s/' + 'a' * 24 + '?format=clash', 'observer': 'mac', 'minimum_by_prefix': {'JP-': 1}}
+        with patch.object(paired, 'measure_variant', return_value={'observer': 'mac', 'path': 'public', 'passed': True, 'profile_sha256': 'abc'}), \
+                patch.object(paired, 'receive', side_effect=lambda *_: [
+                    {'observer': 'us', 'path': p, 'batch': json.loads(peer.stdin.getvalue().splitlines()[-1])['batch'],
+                     'passed': True, 'profile_sha256': 'abc'} for p in paired.PATHS
+                ]):
+            out = paired.collect(peer, mac, 6, variant='stash-legacy')
+            sent = json.loads(peer.stdin.getvalue().splitlines()[-1])
+            self.assertTrue(sent['url'].endswith('?format=stash'))
+            self.assertEqual(sent['variant'], 'stash-legacy')
+            self.assertEqual(out['variant'], 'stash-legacy')
+            self.assertTrue(out['profile_consistent'])

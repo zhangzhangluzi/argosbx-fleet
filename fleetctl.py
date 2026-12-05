@@ -48,9 +48,119 @@ def remote(config,server,command,payload=None,allow_restart=False):
         if p.returncode:raise RuntimeError(server+': '+p.stderr.strip()[:400])
         return json.loads(p.stdout)
 
+def resolve_passphrase_file(config, explicit=None):
+    if explicit:
+        path = Path(explicit).expanduser()
+    elif os.environ.get('ARGOSBX_BACKUP_PASSPHRASE_FILE'):
+        path = Path(os.environ['ARGOSBX_BACKUP_PASSPHRASE_FILE']).expanduser()
+    else:
+        import secrets
+        path = STATE / 'backup-passphrase'
+        if not path.exists():
+            STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, (secrets.token_urlsafe(36) + '\n').encode())
+            finally:
+                os.close(fd)
+            os.chmod(path, 0o600)
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('备份密钥文件不存在或为符号链接')
+    if path.stat().st_mode & 0o077:
+        raise ValueError('备份密钥文件权限过宽，须为 0600')
+    if not path.read_text().strip():
+        raise ValueError('备份密钥文件为空')
+    return path
+
+
+def verify_backup(backup_file, passphrase_file):
+    import hashlib, tarfile, tempfile
+    src = Path(backup_file).expanduser()
+    key = resolve_passphrase_file({}, passphrase_file)
+    if not src.is_file() or src.is_symlink():
+        raise ValueError('备份文件不存在')
+    with tempfile.NamedTemporaryFile(mode='wb', delete=True) as plain:
+        subprocess.run(
+            ['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
+             '-in', str(src), '-out', plain.name, '-pass', 'file:' + str(key)],
+            check=True, capture_output=True,
+        )
+        with tarfile.open(plain.name, mode='r:gz') as tar:
+            members = [m.name for m in tar.getmembers()]
+        required = ('local/servers.json', 'remote/var/lib/sub-store/sub-store.json', 'remote/etc/caddy-sub/Caddyfile')
+        missing = [r for r in required if r not in members]
+        if missing:
+            raise ValueError('备份缺少关键文件：' + ', '.join(missing))
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    return {'verified': True, 'file': str(src), 'sha256': digest, 'members': len(members)}
+
+
+def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5):
+    import io, tarfile, tempfile, time
+    from lease import reachable_ssh_args
+    key = resolve_passphrase_file(config, passphrase_file)
+    coord = config['coordinator']
+    ssh = reachable_ssh_args(config, coord)
+    collect_script = (
+        "python3 -c 'import io, json, sys, tarfile, time; from pathlib import Path; "
+        "buf=io.BytesIO(); files=[Path(\"/var/lib/sub-store/sub-store.json\"),"
+        "*sorted(Path(\"/etc/caddy-sub\").glob(\"*\")),"
+        "*sorted(Path(\"/etc/argosbx-fleet\").glob(\"*.json\")),"
+        "*sorted(Path(\"/etc/systemd/system\").glob(\"argosbx-*.service\")),"
+        "*sorted(Path(\"/etc/systemd/system\").glob(\"argosbx-*.timer\"))]; "
+        "tar=tarfile.open(fileobj=buf,mode=\"w:gz\"); "
+        "[tar.add(str(p), arcname=\"remote/\"+str(p).lstrip(\"/\")) for p in files if p.is_file() and not p.is_symlink()]; "
+        "m=json.dumps({\"created_utc\":time.strftime(\"%Y-%m-%dT%H:%M:%SZ\",time.gmtime())}).encode(); "
+        "ti=tarfile.TarInfo(\"remote/manifest.json\"); ti.size=len(m); ti.mode=0o600; tar.addfile(ti, io.BytesIO(m)); "
+        "tar.close(); sys.stdout.buffer.write(buf.getvalue())'"
+    )
+    remote_gz = subprocess.check_output(ssh + [collect_script], timeout=45)
+    out_dir = STATE / 'backups'
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = Path(backup_file).expanduser() if backup_file else (out_dir / f"fleet-backup-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}.tar.gz.enc")
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inv_path = Path(config_path or os.environ.get('ARGOSBX_SERVERS_FILE', DEFAULT)).expanduser().resolve()
+    with tempfile.NamedTemporaryFile(mode='wb', delete=True) as plain, \
+         tempfile.NamedTemporaryFile(mode='wb', dir=target.parent, delete=False) as tmp_enc:
+        tmp_path = Path(tmp_enc.name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with tarfile.open(fileobj=io.BytesIO(remote_gz), mode='r:gz') as src_tar, \
+                 tarfile.open(plain.name, mode='w:gz') as dst_tar:
+                for member in src_tar.getmembers():
+                    fobj = src_tar.extractfile(member)
+                    dst_tar.addfile(member, fobj)
+                dst_tar.add(str(inv_path), arcname='local/servers.json')
+            subprocess.run(
+                ['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-salt',
+                 '-in', plain.name, '-out', str(tmp_path), '-pass', 'file:' + str(key)],
+                check=True, capture_output=True,
+            )
+            os.replace(tmp_path, target)
+            os.chmod(target, 0o600)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    verified = verify_backup(target, key)
+    if not backup_file and keep > 0:
+        existing = sorted((p for p in out_dir.glob('fleet-backup-*.tar.gz.enc') if p.is_file()),
+                          key=lambda p: p.stat().st_mtime, reverse=True)
+        for stale in existing[keep:]:
+            if stale != target:
+                stale.unlink(missing_ok=True)
+    return {**verified, 'coordinator': coord, 'passphrase_file': str(key)}
+
+
 def main():
-    p=argparse.ArgumentParser();p.add_argument('command',choices=['inspect','protocol-plan','protocol-apply','protocol-recover','domain-plan','domain-stage','domain-commit','domain-recover','xhttp-stage','xhttp-commit','xhttp-recover','diagnose','certificate-audit','cf-audit','dependency-audit']);p.add_argument('--config');p.add_argument('--server',required=True);p.add_argument('--allow-restart',action='store_true');p.add_argument('--observer');p.add_argument('--output');checks=p.add_mutually_exclusive_group();checks.add_argument('--verify-writes',action='store_true');checks.add_argument('--recover-writes',action='store_true');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('command',choices=['inspect','protocol-plan','protocol-apply','protocol-recover','domain-plan','domain-stage','domain-commit','domain-recover','xhttp-stage','xhttp-commit','xhttp-recover','diagnose','certificate-audit','cf-audit','dependency-audit','backup','verify-backup']);p.add_argument('--config');p.add_argument('--server');p.add_argument('--allow-restart',action='store_true');p.add_argument('--observer');p.add_argument('--output');p.add_argument('--backup-file');p.add_argument('--passphrase-file');checks=p.add_mutually_exclusive_group();checks.add_argument('--verify-writes',action='store_true');checks.add_argument('--recover-writes',action='store_true');a=p.parse_args()
+    if a.command=='verify-backup':
+        if not a.backup_file:p.error('--backup-file is required for verify-backup')
+        print(json.dumps(verify_backup(a.backup_file,a.passphrase_file),ensure_ascii=False));return 0
     config=read(a.config)
+    if a.command=='backup':
+        print(json.dumps(create_backup(config,a.config,a.backup_file,a.passphrase_file),ensure_ascii=False));return 0
+    if not a.server:
+        p.error('--server is required for '+a.command)
     if a.server in config.get('external_hosts',{}):
         if a.observer or a.output or a.verify_writes or a.recover_writes:
             raise ValueError('外部主机不使用诊断专用选项')

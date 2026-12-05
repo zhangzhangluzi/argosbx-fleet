@@ -71,3 +71,106 @@ class SubscriptionHealthTests(unittest.TestCase):
                     'http://127.0.0.1:3001/private/api/file/clash?fake=1'):
             with self.assertRaises(ValueError):
                 subscription_health.backend_url(url)
+
+
+class VariantAndLkgTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {
+            'url': 'https://sub.example.com:8443/s/' + 'a' * 24 + '?format=clash',
+            'observer': 'us',
+            'minimum_by_prefix': {'JP-': 2, 'US-': 1},
+            'substore_url': 'http://127.0.0.1:3001/secretbackend/api/file/clash',
+        }
+        self.clash_yaml = (
+            'proxies:\n'
+            '  - {name: JP-1, type: hysteria2, server: a.example, port: 443}\n'
+            '  - {name: JP-2, type: vless, network: xhttp, server: b.example, port: 443}\n'
+            '  - {name: US-1, type: vless, server: c.example, port: 443}\n'
+            'proxy-groups:\n  - {name: Auto, type: url-test, proxies: [JP-1]}\n'
+            'rules:\n  - MATCH,Auto\n'
+            'rule-providers:\n  国内域名: {type: http, behavior: domain, format: mrs}\n'
+        ).encode()
+        self.legacy_yaml = (
+            'proxies:\n'
+            '  - {name: JP-1, type: hysteria2, server: a.example, port: 443}\n'
+            '  - {name: US-1, type: vless, server: c.example, port: 443}\n'
+            'proxy-groups:\n  - {name: Auto, type: url-test, proxies: [JP-1]}\n'
+            'rules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,Auto\n'
+            'rule-providers:\n  广告域名: {type: http, behavior: domain, format: mrs}\n'
+        ).encode()
+        self.sr_plain = (
+            'hysteria2://pw@a.example:443#JP-1\n'
+            'vless://id@b.example:443#JP-2\n'
+            'vless://id@c.example:443#US-1\n'
+            'trojan://pw@d.example:443#TW-1\n'
+        ).encode()
+        self.sr_config = (
+            '[General]\nbypass-tun = 192.168.0.0/16\n'
+            '[Proxy Group]\nAuto = url-test\n'
+            '[Rule]\nDOMAIN-SET,https://sub.example.com/ads,REJECT\nGEOIP,CN,DIRECT\nFINAL,Auto\n'
+        ).encode()
+
+    def test_checked_variant_rules_and_legacy_enforcement(self):
+        import base64
+        _, count = subscription_health.checked_variant(self.clash_yaml, 'clash', self.cfg['minimum_by_prefix'])
+        self.assertEqual(count, 3)
+        _, leg_count = subscription_health.checked_variant(self.legacy_yaml, 'stash-legacy', self.cfg['minimum_by_prefix'])
+        self.assertEqual(leg_count, 2)
+        with self.assertRaisesRegex(ValueError, 'xhttp'):
+            subscription_health.checked_variant(self.clash_yaml, 'stash-legacy', self.cfg['minimum_by_prefix'])
+        sr_b64 = base64.b64encode(self.sr_plain)
+        self.assertEqual(subscription_health.checked_variant(sr_b64, 'shadowrocket', self.cfg['minimum_by_prefix'])[1], 4)
+        self.assertEqual(subscription_health.checked_variant(self.sr_config, 'shadowrocket-config', self.cfg['minimum_by_prefix'])[1], 8)
+        self.assertEqual(subscription_health.checked_variant(b'trojan://pw@d.example:443#TW-1\n', 'shadowrocket-tw', {})[1], 1)
+
+    def test_matrix_lkg_staging_sync_and_preserves_good_cache_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cfg_path = root / 'sub.json'
+            cfg_path.write_text(json.dumps(self.cfg))
+            state_path = root / 'state.json'
+            lkg_stage = root / 'stage'
+            lkg_pub = root / 'pub'
+
+            def fake_run(cmd, **_kwargs):
+                url = cmd[-1]
+                ua = cmd[cmd.index('-A') + 1] if '-A' in cmd else ''
+                footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05'
+                if 'format=stash' in url:
+                    body = self.legacy_yaml if 'Stash/3.4.0' in ua else self.clash_yaml
+                elif 'format=shadowrocket-config' in url:
+                    body = self.sr_config
+                elif 'format=shadowrocket-jp' in url:
+                    body = b'hysteria2://pw@a.example:443#JP-1\n'
+                elif 'format=shadowrocket' in url:
+                    body = self.sr_plain
+                else:
+                    body = self.clash_yaml
+                return subprocess.CompletedProcess(cmd, 0, body + footer, b'')
+
+            with patch.object(subscription_health.subprocess, 'run', side_effect=fake_run), \
+                    patch.object(subscription_health, 'check_profile'):
+                rc = subscription_health.main(cfg_path, state_path, force=True, lkg_dir=lkg_stage, countries=('jp',))
+                self.assertEqual(rc, 0)
+                for fname in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml',
+                              'shadowrocket.txt', 'shadowrocket-config.conf', 'shadowrocket-jp.txt'):
+                    p = lkg_stage / fname
+                    self.assertTrue(p.exists(), fname)
+                    self.assertEqual(p.stat().st_mode & 0o777, 0o644)
+                (lkg_stage / 'evil.txt').write_text('ignore')
+                synced = subscription_health.sync_lkg(lkg_stage, lkg_pub)
+                self.assertEqual(synced['synced'], 6)
+                self.assertFalse((lkg_pub / 'evil.txt').exists())
+
+                prev_legacy = (lkg_stage / 'stash-legacy.yaml').read_bytes()
+
+                def fail_legacy(cmd, **kw):
+                    ua = cmd[cmd.index('-A') + 1] if '-A' in cmd else ''
+                    if 'Stash/3.4.0' in ua:
+                        return subprocess.CompletedProcess(cmd, 0, b'bad\n502 0 0.01 0.02 0.03 0.04 0.05', b'')
+                    return fake_run(cmd, **kw)
+
+                with patch.object(subscription_health.subprocess, 'run', side_effect=fail_legacy):
+                    rc2 = subscription_health.main(cfg_path, state_path, force=True, lkg_dir=lkg_stage, countries=('jp',))
+                    self.assertEqual(rc2, 1)
+                self.assertEqual((lkg_stage / 'stash-legacy.yaml').read_bytes(), prev_legacy)

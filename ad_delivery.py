@@ -14,7 +14,7 @@ import yaml
 
 import ad_rules
 from country_routes import AD_JOURNAL, store_ad_asset
-from dns_policy import console_dns, console_routes, console_rules
+from dns_policy import LOCAL_DOH, console_dns, console_routes, console_rules
 import publication
 from servers import check_profile, check_sr_ads, digest, get, request
 from storage import lock, save
@@ -126,8 +126,10 @@ def replace_exceptions(rules, previous, desired, ad_rule):
 
 def replace_dns(policy, client, previous, desired):
     old, new = console_dns(client, previous), console_dns(client, desired)
+    suffix = '#DIRECT' if client == 'clash' else ''
     for host in dict.fromkeys((*old, *new)):
-        if host in policy and policy[host] not in (old.get(host), new.get(host)):
+        legacy = [LOCAL_DOH + suffix] if previous.get(host) == 'DIRECT' else None
+        if host in policy and policy[host] not in (old.get(host), new.get(host), legacy):
             raise ValueError('后台域名已有独立 DNS 策略：' + host)
         if host in new:
             policy[host] = new[host]

@@ -36,8 +36,10 @@ def sanitize(profile,origin):
         if name=='广告域名':
             valid=bool(re.fullmatch(re.escape(origin)+r'/rules/ad/ads-[0-9a-f]{64}\.mrs',url))
         else:
-            valid=url=='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/'+(
+            kind='cn-domain' if name=='国内域名' else 'cn-ip'
+            raw_url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/'+(
                 'geosite/cn.mrs' if name=='国内域名' else 'geoip/cn.mrs')
+            valid=(url==raw_url or bool(re.fullmatch(re.escape(origin)+rf'/rules/geo/{kind}-[0-9a-f]{{64}}\.mrs',url)))
         if not valid:raise ValueError('原订阅规则集地址变化')
         cleaned={k:copy.deepcopy(v) for k,v in value.items() if k in PROVIDER_FIELDS}
         for k in ('url','path','proxy'):

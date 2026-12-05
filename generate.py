@@ -6,11 +6,13 @@ from storage import save
 from protocols import LABELS, IDS, node_label, protocol_type, families as node_families
 from dns_policy import harden_config, harden_shadowrocket
 import ad_rules
+import geo_rules
 import stash_refresh
 root=pathlib.Path(__file__).parent
 stash_compat=(root/'stash-compat.js').read_text()
 inventory=active_config(globals().get('inventory_override') or read())
 ad_snapshot=ad_rules.load(inventory)
+geo_snapshot=geo_rules.load(inventory)
 node_hosts=host_map(inventory)
 specs={s['id']:s for s in inventory['servers']}
 countries={s['country']:s['country_name'] for s in specs.values()}
@@ -35,6 +37,8 @@ for fmt in ('clash','stash'):
     base=harden_config(base,fmt,hosts=node_hosts,tailscale=inventory.get('tailscale'))
     if ad_snapshot:
         ad_rules.use_provider(base,inventory,ad_snapshot)
+    if geo_snapshot:
+        geo_rules.use_providers(base,inventory,geo_snapshot)
     health={'url':'https://www.gstatic.com/generate_204','interval':inventory.get('health',{}).get('interval',1800),'tolerance':inventory.get('health',{}).get('tolerance',100),'lazy':True}
     if fmt == 'clash':
         base['unified-delay']=True
@@ -76,7 +80,7 @@ for fmt in ('clash','stash'):
         script=stash_refresh.template(stash_refresh.unified_file(script), fmt, inventory['subscription']['public_url'])
     files.append({'name':fmt,'displayName':'ArgoSBX · '+fmt,'type':'mihomoConfig','sourceType':'collection','sourceName':'all','process':[{'type':'Script Operator','args':{'mode':'script','content':script}}]})
 # Shadowrocket configuration keeps the accepted DNS, Play and Telegram rules.
-sr=harden_shadowrocket((root/'templates'/'base-shadowrocket.conf').read_text(),hosts=node_hosts,tailscale=inventory.get('tailscale'),ads_url=inventory['subscription']['backend_url'].rstrip('/')+'/api/file/shadowrocket-ads')
+sr=harden_shadowrocket((root/'templates'/'base-shadowrocket.conf').read_text(),hosts=node_hosts,tailscale=inventory.get('tailscale'),ads_url=inventory['subscription']['backend_url'].rstrip('/')+'/api/file/shadowrocket-ads',china_url=geo_rules.shadowrocket_chinamax_url(inventory,geo_snapshot) if geo_snapshot else None)
 sr+='\n[Proxy Group]\n';start=sr.index('[Proxy Group]');end=len(sr)
 groups=['[Proxy Group]','日常线路 = select, '+', '.join('地区-'+label for label in countries.values()),'AI线路 = select, 日常线路, '+', '.join(purpose_groups),'Telegram = select, 日常线路, '+', '.join(purpose_groups)]
 for code,label in countries.items():

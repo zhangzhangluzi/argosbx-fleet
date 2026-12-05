@@ -1,12 +1,21 @@
 // Shared by Stash file generation and download response headers.
-function stashModern(req = {}) {
+function stashVersionCheck(req = {}) {
   const ua = String(Object.entries(req.headers || {}).find(([k]) => k.toLowerCase() === 'user-agent')?.[1] || '').toLowerCase();
   // XHTTP / VLESS Encryption: iOS/tvOS 3.6+, macOS 4.3+.
-  // Unknown clients receive the fleet's 3.4-compatible subset.
   const version = ua.match(/\bstash(?:[\s_-]?mac)?[\/\s]+(\d+)\.(\d+)(?:\.(\d+))?/);
-  const mac = /stash[\s_-]?mac|macos|mac os x/.test(ua) || (version && Number(version[1]) >= 4 && !/iphone|ipad|ios|tvos/.test(ua));
+  if (!version) return { known: false, modern: false };
+  const mac = /stash[\s_-]?mac|macos|mac os x/.test(ua) || (Number(version[1]) >= 4 && !/iphone|ipad|ios|tvos/.test(ua));
   const minimum = mac ? [4, 3] : [3, 6];
-  return !!(version && (Number(version[1]) > minimum[0] || Number(version[1]) === minimum[0] && Number(version[2]) >= minimum[1]));
+  const modern = Number(version[1]) > minimum[0] || (Number(version[1]) === minimum[0] && Number(version[2]) >= minimum[1]);
+  return { known: true, modern };
+}
+
+function stashModern(req = {}) {
+  return stashVersionCheck(req).modern;
+}
+
+function stashUseComplete(req = {}) {
+  return stashModern(req);
 }
 
 function stashCompatibleConfig(config, req = {}) {
@@ -16,7 +25,7 @@ function stashCompatibleConfig(config, req = {}) {
     node['benchmark-url'] = 'http://www.gstatic.com/generate_204';
     node['benchmark-timeout'] = 8; // seconds; Mihomo uses milliseconds.
   }
-  if (!stashModern(req)) {
+  if (!stashUseComplete(req)) {
     const policy = config.dns['nameserver-policy'];
     policy['geosite:cn'] = policy['rule-set:国内域名'];
     delete policy['rule-set:国内域名'];
@@ -25,7 +34,7 @@ function stashCompatibleConfig(config, req = {}) {
 }
 
 function stashCompatibleProxies(proxies, req = {}) {
-  const compatible = stashModern(req) ? proxies : proxies.filter(p =>
+  const compatible = stashUseComplete(req) ? proxies : proxies.filter(p =>
     p.network !== 'xhttp' && !(p.type === 'vless' && p.encryption && p.encryption !== 'none'));
   if (!compatible.length) throw new Error('No proxies compatible with this Stash version');
   return compatible;

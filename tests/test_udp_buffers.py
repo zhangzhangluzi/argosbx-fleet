@@ -309,5 +309,29 @@ class BootstrapBufferPolicy(unittest.TestCase):
             verify.assert_not_called()
 
 
+class AttachedBufferTests(unittest.TestCase):
+    def test_attached_server_engines_resolve_expected_binary_and_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            attached_dir = home / 'attached'
+            attached_dir.mkdir()
+            (attached_dir / 'server.json').write_text(json.dumps({
+                'engines': {
+                    '/etc/sing-box/config.json': {
+                        'service': 'sing-box.service', 'core': 'sing-box', 'binary': '/usr/bin/sing-box',
+                    },
+                    '/etc/argosbx-gcp-cf/xhttp.json': {
+                        'service': 'argosbx-gcp-cf-xhttp.service', 'core': 'xray', 'binary': '/opt/argosbx-gcp-cf/xray',
+                    },
+                }
+            }))
+            with patch.object(buffers, 'HOME', home):
+                self.assertEqual(buffers.default_service(), 'sing-box.service')
+                self.assertEqual(buffers.expected_binary('sing-box.service'), Path('/usr/bin/sing-box'))
+                self.assertEqual(buffers.expected_binary('argosbx-gcp-cf-xhttp.service'), Path('/opt/argosbx-gcp-cf/xray'))
+                with self.assertRaises(ValueError):
+                    buffers.expected_binary('ssh.service')
+
+
 if __name__ == '__main__':
     unittest.main()

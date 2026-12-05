@@ -37,6 +37,7 @@ DOMESTIC_BUSINESS_HOSTS = [
 ]
 LOCAL_DOH = 'https://223.6.6.6/dns-query'
 BACKUP_LOCAL_DOH = 'https://doh.pub/dns-query'
+BOOTSTRAP_IPS = ('223.6.6.6', '223.5.5.5')
 DOMESTIC_RESOLVERS = (LOCAL_DOH, BACKUP_LOCAL_DOH)
 DOMESTIC_DOH_ROUTE = 'DOMAIN,doh.pub,DIRECT'
 STASH_TELEGRAM_DNS_RULES = tuple(f'IP-CIDR,{ip}/32,Telegram,no-resolve' for ip in STASH_TELEGRAM_IPS)
@@ -50,7 +51,7 @@ REMOTE_CONTROL_PROCESS = r'(?i)^(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*$
 REMOTE_CONTROL_RULE = 'PROCESS-NAME-REGEX,' + REMOTE_CONTROL_PROCESS + ',DIRECT'
 DNS_DOMAINS = ['dns.alidns.com', 'doh.pub', 'dot.pub', 'dns.google',
                'cloudflare-dns.com', 'one.one.one.one', 'dns.quad9.net']
-DNS_IPS = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4', '223.5.5.5',
+DNS_IPS = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
            '119.29.29.29', '9.9.9.9', '149.112.112.112']
 DNS_IPV6 = ['2606:4700:4700::1111', '2606:4700:4700::1001',
             '2001:4860:4860::8888', '2001:4860:4860::8844',
@@ -77,7 +78,7 @@ def console_rules(routes):
 
 def console_dns(client, routes):
     return {host: [url + ('#' + route if client == 'clash' else '')
-                   for url in (REMOTE if route == '日常线路' else [LOCAL_DOH])]
+                   for url in (REMOTE if route == '日常线路' else DOMESTIC_RESOLVERS)]
             for host, route in routes.items()}
 
 
@@ -93,7 +94,7 @@ def guarded_rules(original, tailscale=None):
     guards += ['DOMAIN-SUFFIX,'+d+',DIRECT' for d in FEISHU]
     guards += ['DOMAIN-SUFFIX,'+d+',日常线路' for d in DIAGNOSTIC_DOMAINS]
     guards += console_rules(console_routes())
-    guards += ['IP-CIDR,223.6.6.6/32,DIRECT,no-resolve']
+    guards += ['IP-CIDR,' + ip + '/32,DIRECT,no-resolve' for ip in BOOTSTRAP_IPS]
     guards += ['DOMAIN,' + d + ',日常线路' for d in DNS_DOMAINS]
     guards += ['IP-CIDR,' + ip + '/32,日常线路,no-resolve' for ip in DNS_IPS]
     guards += ['IP-CIDR6,' + ip + '/128,日常线路,no-resolve' for ip in DNS_IPV6]
@@ -202,7 +203,7 @@ def update_shadowrocket_policy(content):
     return content[:start] + '\n'.join(telegram_rules(ai_rules(rules))) + content[end:]
 
 
-def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
+def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, china_url=None):
     node_hosts=dict(host_map() if hosts is None else hosts)
     if tailscale:
         suffix=tailscale['magic_dns_suffix']
@@ -215,7 +216,8 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None):
         result, count = re.subn(r'^' + re.escape(key) + r'\s*=.*$', key + ' = ' + value, result, flags=re.M)
         assert count == 1, 'Unexpected Shadowrocket setting: ' + key
     result = re.sub(r'^GEOIP,CN,DIRECT,no-resolve$', 'GEOIP,CN,DIRECT', result, flags=re.M)
-    direct_set='DOMAIN-SET,https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/ChinaMax/ChinaMax_Domain.list,DIRECT'
+    target_china = china_url or 'https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Shadowrocket/ChinaMax/ChinaMax_Domain.list'
+    direct_set='DOMAIN-SET,'+target_china+',DIRECT'
     if direct_set not in result:result=result.replace('GEOIP,CN,DIRECT',direct_set+'\nGEOIP,CN,DIRECT')
     rule_start = result.index('[Rule]') + len('[Rule]')
     next_section = result.find('\n[', rule_start)

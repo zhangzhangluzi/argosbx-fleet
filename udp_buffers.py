@@ -30,10 +30,40 @@ def identity(pid):
             'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
 
 
+def attached_services():
+    path = HOME / 'attached' / 'server.json'
+    if not path.exists():
+        return {}
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    engines = doc.get('engines')
+    if not isinstance(engines, dict):
+        return {}
+    found = {}
+    for spec in engines.values():
+        if (isinstance(spec, dict) and spec.get('core') in ('sing-box', 'xray')
+                and isinstance(spec.get('service'), str) and spec['service']
+                and isinstance(spec.get('binary'), str) and spec['binary'].startswith('/')):
+            found[spec['service']] = Path(spec['binary'])
+    return found
+
+
+def default_service():
+    attached = attached_services()
+    if 'sing-box.service' in attached:
+        return 'sing-box.service'
+    return next(iter(attached), 'sb')
+
+
 def expected_binary(unit):
-    if unit not in SERVICES:
-        raise ValueError('unsupported proxy service')
-    return Path('/root/agsbx') / SERVICES[unit]
+    if unit in SERVICES:
+        return Path('/root/agsbx') / SERVICES[unit]
+    attached = attached_services()
+    if unit in attached:
+        return attached[unit]
+    raise ValueError('unsupported proxy service')
 
 
 def service(unit='sb'):
@@ -312,10 +342,10 @@ def recover():
             'default': record['default_before'], 'newer_sockets_retained_until_close': True}
 
 
-def inspect(unit='sb'):
-    owner = service(unit)
+def inspect(unit=None):
+    owner = service(unit or default_service())
     with udp_sockets(owner['pid']) as held:
-        return {'unit': unit, 'owner': owner, 'default': int(SYSCTL.read_text()), 'maximum': int(LIMIT.read_text()),
+        return {'unit': unit or default_service(), 'owner': owner, 'default': int(SYSCTL.read_text()), 'maximum': int(LIMIT.read_text()),
                 'persistent': snapshot_file(), 'sockets': [data for _, data in held]}
 
 
@@ -323,12 +353,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['inspect', 'apply', 'recover'])
     parser.add_argument('--effective-bytes', type=int, default=DEFAULT_BYTES)
-    parser.add_argument('--service', choices=sorted(SERVICES), default=None,
-                        help='proxy service to inspect/tune; defaults to sb; recovery uses its saved service')
+    parser.add_argument('--service', choices=sorted(set(SERVICES) | set(attached_services())), default=None,
+                        help='proxy service to inspect/tune; defaults to sb or attached host core; recovery uses its saved service')
     args = parser.parse_args()
     if args.action == 'recover' and args.service is not None:
         parser.error('recover selects the service from its transaction; omit --service')
     with lock(HOME / 'udp-buffers.lock'):
-        result = (apply(args.effective_bytes, args.service or 'sb') if args.action == 'apply'
-                  else inspect(args.service or 'sb') if args.action == 'inspect' else recover())
+        unit = args.service or default_service()
+        result = (apply(args.effective_bytes, unit) if args.action == 'apply'
+                  else inspect(unit) if args.action == 'inspect' else recover())
     print(json.dumps(result))

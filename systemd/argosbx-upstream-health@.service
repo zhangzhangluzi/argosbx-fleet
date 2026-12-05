@@ -1,6 +1,7 @@
 [Unit]
 Description=Check remote fleet subscription sources (%i)
 After=network-online.target sub-store.service
+OnFailure=argosbx-ad-alert@%n.service
 
 [Service]
 Type=oneshot

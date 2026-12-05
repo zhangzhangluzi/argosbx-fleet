@@ -48,19 +48,26 @@ SCRIPT
         self.assertIn('content-type',result['result']['headers']);self.assertNotIn('Content-Length',result['result']['headers'])
         return value
 
-    def test_stash_user_agent_receives_full_native_profile(self):
-        r=self.render({'headers':{'User-Agent':'Stash/3.4.0 CFNetwork/1'}})
+    def test_stash_user_agent_receives_full_native_profile_for_modern_or_versionless(self):
+        r=self.render({'headers':{'User-Agent':'Stash/3.6.0 CFNetwork/1'}})
         v=self.check(r,2);self.assertEqual(r['usedProfile'],'stash')
         self.assertEqual(v['proxies'][0]['auth'],'fixture');self.assertNotIn('password',v['proxies'][0])
         self.assertNotIn('tun',v);self.assertEqual(r['result']['headers']['vary'],'Origin, User-Agent')
 
-    def test_xhttp_is_complete_for_all_and_version_gated_for_single_servers(self):
+    def test_xhttp_and_dns_are_version_gated_for_known_legacy_stash_on_all_collections(self):
         full=self.check(self.render({'headers':{'user-agent':'Stash/3.6.0'}}),2)
         for ua,count in [('Stash/3.4.0',1),('Stash/3.5.0',1),('Stash/3.6.0',2),('Stash/3.10.0',2),('StashMac/4.2.0',1),('StashMac/4.3.0',2),('Stash/4.2.0 Darwin/24',1),('Stash/4.0.0 iPhone',2)]:
             with self.subTest(ua=ua):
                 req={'headers':{'user-agent':ua}}
-                self.assertEqual(self.check(self.render(req),2),full)
-                self.check(self.render(req,collection='shadowrocket-jp'),count)
+                all_profile=self.check(self.render(req),count)
+                country_profile=self.check(self.render(req,collection='shadowrocket-jp'),count)
+                if count==2:
+                    self.assertEqual(all_profile,full)
+                    self.assertIn('rule-set:国内域名',all_profile['dns']['nameserver-policy'])
+                else:
+                    self.assertIn('geosite:cn',all_profile['dns']['nameserver-policy'])
+                    self.assertNotIn('rule-set:国内域名',all_profile['dns']['nameserver-policy'])
+                    self.assertIn('geosite:cn',country_profile['dns']['nameserver-policy'])
 
     def test_configured_health_cadence_has_no_stash_select_timer(self):
         for interval in (900,1800):
@@ -141,12 +148,14 @@ try {const input={$content:JSON.stringify({proxies:NODES}),$options:{_req:REQUES
         return json.loads(subprocess.check_output(['node','-e',script],text=True))
 
     def test_direct_file_matches_download_for_all_client_versions(self):
-        for ua in ['Stash/3.4.0','Stash/3.5.0','Stash/3.6.2','StashMac/4.2.0','StashMac/4.3.0','Stash','Mozilla/5.0','']:
+        for ua,expected_count in [('Stash/3.4.0',1),('Stash/3.5.0',1),('Stash/3.6.2',2),('StashMac/4.2.0',1),('StashMac/4.3.0',2),('Stash',2),('Mozilla/5.0',2),('',2)]:
             with self.subTest(ua=ua):
                 req={'query':{'target':'Stash'},'headers':{'User-Agent':ua}}
                 file=self.render_file({**req,'path':'/api/file/stash'});download=self.render(req)
                 self.assertNotIn('error',file)
-                self.assertEqual(json.loads(file['$content'].split('\n',1)[1]),json.loads(download['result']['body']))
+                parsed=json.loads(file['$content'].split('\n',1)[1])
+                self.assertEqual(len(parsed['proxies']),expected_count)
+                self.assertEqual(parsed,json.loads(download['result']['body']))
                 headers=file['$options']['_res']['headers']
                 self.assertEqual(headers['cache-control'],'private, no-store')
                 self.assertEqual(headers['vary'],'Origin, User-Agent')

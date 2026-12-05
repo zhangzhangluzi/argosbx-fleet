@@ -183,8 +183,9 @@ def validate(data):
         jump=backend_relay.get('jump_server')
         if jump is not None and (not isinstance(jump,str) or jump==coordinator or not any(s['id']==jump and s.get('status','active')=='active' for s in data['servers'])):
             raise ValueError('订阅管理 SSH 跳板必须是另一台已启用服务器')
-    if 'ad_rules_snapshot' in data['subscription']:
-        check(data['subscription']['ad_rules_snapshot'], r'[^\r\n]+', 'subscription.ad_rules_snapshot')
+    for key in ('ad_rules_snapshot', 'geo_rules_snapshot'):
+        if key in data['subscription']:
+            check(data['subscription'][key], r'[^\r\n]+', 'subscription.' + key)
     cache_keys = [s['subscription']['cache_key'] for s in data['servers'] if 'cache_key' in s['subscription']]
     if len(cache_keys) != len(set(cache_keys)):
         raise ValueError('各订阅源需要独立缓存键')

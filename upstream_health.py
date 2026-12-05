@@ -89,7 +89,13 @@ def source_rows(database, instance):
             content = item.get('content')
             if not isinstance(content, str):
                 raise ValueError('invalid local snapshot')
-            selected.append({**row, 'kind': 'snapshot', 'content': content})
+            snap_ts = item.get('snapshot_at')
+            if snap_ts is None and type(item.get('updatedAt')) in (int, float) and item['updatedAt'] > 1e12:
+                snap_ts = item['updatedAt'] / 1000.0
+            entry = {**row, 'kind': 'snapshot', 'content': content}
+            if type(snap_ts) in (int, float) and math.isfinite(snap_ts) and snap_ts > 0:
+                entry['snapshot_at'] = snap_ts
+            selected.append(entry)
             continue
         if item.get('source') != 'remote':
             raise ValueError('unsupported source mode')
@@ -146,6 +152,8 @@ def check_source(source, opener=None):
     try:
         kind = source.get('kind', 'remote')
         if kind == 'snapshot':
+            if type(source.get('snapshot_at')) in (int, float) and math.isfinite(source['snapshot_at']) and source['snapshot_at'] > 0:
+                result['snapshot_at'] = source['snapshot_at']
             result.update(nodes=check_body(source['content'].encode()), passed=True)
             return result
         raw = source['url']
@@ -240,7 +248,7 @@ def update_row(source, item, before, now):
         row['last_fresh_success'] = now if passed else before.get('last_fresh_success')
     if not passed and 'nodes' in before:
         row['nodes'] = before['nodes']
-    if source['kind'] == 'local-export' and not passed and 'snapshot_at' in before:
+    if source['kind'] in ('local-export', 'snapshot') and not passed and 'snapshot_at' in before:
         row['snapshot_at'] = before['snapshot_at']
     return row
 

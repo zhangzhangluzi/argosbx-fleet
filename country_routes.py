@@ -7,8 +7,12 @@ COMPRESSION_JOURNAL=Path('/etc/argosbx-fleet/share-compression-journal.json')
 RAW_COMPRESSION_JOURNAL=Path('/etc/argosbx-fleet/raw-compression-journal.json')
 RAW_COMPRESSION_TIMER='argosbx-raw-compression-rollback.timer'
 AD_JOURNAL = Path('/etc/argosbx-fleet/ad-route-journal.json')
+GEO_JOURNAL = Path('/etc/argosbx-fleet/geo-route-journal.json')
+LKG_JOURNAL = Path('/etc/argosbx-fleet/sub-lkg-journal.json')
 RETIRED_JOURNAL = Path('/etc/argosbx-fleet/retired-country-journal.json')
 AD_ROOT = Path('/srv/argosbx/ad-rules')
+GEO_ROOT = Path('/srv/argosbx/geo-rules')
+LKG_ROOT = Path('/srv/argosbx/sub-lkg')
 AD_ROUTES = '''# BEGIN FLEET AD RULES
 handle /rules/ad/ads-*.mrs {
  uri strip_prefix /rules/ad
@@ -18,6 +22,19 @@ handle /rules/ad/ads-*.mrs {
  file_server
 }
 # END FLEET AD RULES
+'''
+GEO_ROUTES = '''# BEGIN FLEET GEO RULES
+handle /rules/geo/* {
+ uri strip_prefix /rules/geo
+ root * /srv/argosbx/geo-rules
+ @geo_mrs path *.mrs
+ header @geo_mrs Content-Type application/octet-stream
+ @geo_list path *.list
+ header @geo_list Content-Type "text/plain; charset=utf-8"
+ header Cache-Control "public, max-age=31536000, immutable"
+ file_server
+}
+# END FLEET GEO RULES
 '''
 
 def compression_render(text):
@@ -180,6 +197,151 @@ def ad_finish(restore=False, journal=AD_JOURNAL):
         return compression_finish(restore=restore, journal=journal)
     return retired_finish(restore=restore, journal=journal)
 
+
+def geo_render(text):
+    if text.count(GEO_ROUTES) == 1 and text.count('/rules/geo/') == 1:
+        return text
+    if '/rules/geo/' in text or 'FLEET GEO RULES' in text or text.count('# END FLEET AD RULES') != 1:
+        raise ValueError('无法确认国内规则发布路由的作用域')
+    return text.replace('# END FLEET AD RULES\n', '# END FLEET AD RULES\n\n' + GEO_ROUTES, 1)
+
+
+def stage_geo(path=Path('/etc/caddy-sub/argosbx.caddy'), main=Path('/etc/caddy-sub/Caddyfile'), journal=GEO_JOURNAL):
+    GEO_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    return stage_import(geo_render, path, main, journal)
+
+
+def geo_finish(restore=False, journal=GEO_JOURNAL):
+    return ad_finish(restore=restore, journal=journal)
+
+
+def lkg_render(text):
+    start, end = '# BEGIN FLEET SUB LKG', '# END FLEET SUB LKG'
+    if text.count(start) != text.count(end) or text.count(start) > 1:
+        raise ValueError('静态兜底缓存标记异常')
+    auth = re.search(r'(?m)^\s*@ti_unified path_regexp ti_unified (.+)$', text)
+    marker = '# END TI UNIFIED SUBSCRIPTION'
+    if not auth or text.count(marker) != 1:
+        raise ValueError('未找到统一订阅认证规则或作用域')
+    block = (
+        f'{start}\n'
+        'handle_errors {\n'
+        ' @lkg_gateway expression `{err.status_code} in [502, 503, 504]`\n'
+        ' handle @lkg_gateway {\n'
+        f'  @lkg_auth path_regexp lkg_auth {auth.group(1).strip()}\n'
+        '  handle @lkg_auth {\n'
+        '   header Cache-Control "no-store"\n'
+        '   header X-Subscription-Fallback "lkg-cache"\n'
+        '   root * /srv/argosbx/sub-lkg\n'
+        '   @lkg_sr_cfg query format=shadowrocket-config\n'
+        '   handle @lkg_sr_cfg {\n'
+        '    header Content-Type "text/plain; charset=utf-8"\n'
+        '    rewrite * /shadowrocket-config.conf\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_country expression `{query.format}.matches("^shadowrocket-[a-z]{2}$")`\n'
+        '   handle @lkg_country {\n'
+        '    header Content-Type "text/plain; charset=utf-8"\n'
+        '    rewrite * /{query.format}.txt\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_sr_q query format=shadowrocket\n'
+        '   handle @lkg_sr_q {\n'
+        '    header Content-Type "text/plain; charset=utf-8"\n'
+        '    rewrite * /shadowrocket.txt\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_sr_ua {\n'
+        '    not query format=*\n'
+        '    header_regexp lkg_sr_ua User-Agent (?i)shadowrocket\n'
+        '   }\n'
+        '   handle @lkg_sr_ua {\n'
+        '    header Content-Type "text/plain; charset=utf-8"\n'
+        '    rewrite * /shadowrocket.txt\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_stash_legacy_q {\n'
+        '    query format=stash\n'
+        r'    header_regexp lkg_stash_old_q User-Agent (?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)' + '\n'
+        '   }\n'
+        '   handle @lkg_stash_legacy_q {\n'
+        '    header Content-Type "application/yaml; charset=utf-8"\n'
+        '    rewrite * /stash-legacy.yaml\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_stash_q query format=stash\n'
+        '   handle @lkg_stash_q {\n'
+        '    header Content-Type "application/yaml; charset=utf-8"\n'
+        '    rewrite * /stash-modern.yaml\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_stash_legacy_ua {\n'
+        '    not query format=*\n'
+        r'    header_regexp lkg_stash_old_ua User-Agent (?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)' + '\n'
+        '   }\n'
+        '   handle @lkg_stash_legacy_ua {\n'
+        '    header Content-Type "application/yaml; charset=utf-8"\n'
+        '    rewrite * /stash-legacy.yaml\n'
+        '    file_server\n'
+        '   }\n'
+        '   @lkg_stash_ua {\n'
+        '    not query format=*\n'
+        '    header_regexp lkg_stash_ua User-Agent (?i)stash\n'
+        '   }\n'
+        '   handle @lkg_stash_ua {\n'
+        '    header Content-Type "application/yaml; charset=utf-8"\n'
+        '    rewrite * /stash-modern.yaml\n'
+        '    file_server\n'
+        '   }\n'
+        '   handle {\n'
+        '    header Content-Type "application/yaml; charset=utf-8"\n'
+        '    rewrite * /clash.yaml\n'
+        '    file_server\n'
+        '   }\n'
+        '  }\n'
+        ' }\n'
+        '}\n'
+        f'{end}\n'
+    )
+    if start in text:
+        a = text.index(start)
+        b = text.index(end, a) + len(end)
+        if b < len(text) and text[b] == '\n':
+            b += 1
+        return text[:a] + block + text[b:]
+    return text.replace(marker + '\n', marker + '\n' + block, 1)
+
+
+def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL):
+    if journal.exists():
+        raise ValueError('订阅缓存兜底路由有待恢复事务')
+    LKG_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    before = path.read_text()
+    after = lkg_render(before)
+    if before == after:
+        return {'changed': False}
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.caddy') as candidate:
+        candidate.write(after)
+        candidate.flush()
+        subprocess.run(['/usr/local/bin/caddy', 'validate', '--config', candidate.name, '--adapter', 'caddyfile'],
+                       check=True, capture_output=True)
+    pid = int(subprocess.check_output(['systemctl', 'show', 'caddy-sub', '-p', 'MainPID', '--value']))
+    if pid <= 1:
+        raise ValueError('Caddy 进程不可确认')
+    st = path.stat()
+    save(journal, {'before': before, 'after': after, 'uid': st.st_uid, 'gid': st.st_gid,
+                   'mode': st.st_mode & 0o777, 'pid': pid})
+    if path.read_text() != before:
+        raise ValueError('Caddy 配置发生并发变化，保留事务')
+    atomic(path, after, st.st_mode & 0o777)
+    os.chown(path, st.st_uid, st.st_gid)
+    os.kill(pid, signal.SIGUSR1)
+    return {'changed': True, 'caddy_pid': pid, 'pending_readback': True}
+
+
+def lkg_finish(restore=False, path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL):
+    return retired_finish(restore=restore, path=path, journal=journal)
+
 def compression_finish(restore=False,journal=COMPRESSION_JOURNAL):
     if not journal.exists():return {'pending':False}
     saved=json.loads(journal.read_text());path=Path(saved['path']);main=Path(saved['main'])
@@ -295,7 +457,7 @@ if __name__=='__main__':
     import argparse
     import sys
     from storage import lock
-    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
+    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','geo-stage','geo-finish','geo-recover','lkg-stage','lkg-finish','lkg-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
     with lock('/etc/argosbx-fleet/agent.lock',timeout=30 if command=='raw-compression-recover' else 0):
         if command=='retired-stage':result=retired_stage(json.load(sys.stdin)['countries'])
         elif command.startswith('retired-'):result=retired_finish(command=='retired-recover')
@@ -305,5 +467,9 @@ if __name__=='__main__':
         elif command.startswith('compression-'):result=compression_finish(command=='compression-recover')
         elif command=='ads-stage':result=stage_ads(json.load(sys.stdin))
         elif command.startswith('ads-'):result=ad_finish(command=='ads-recover')
+        elif command=='geo-stage':result=stage_geo()
+        elif command.startswith('geo-'):result=geo_finish(command=='geo-recover')
+        elif command=='lkg-stage':result=stage_lkg()
+        elif command.startswith('lkg-'):result=lkg_finish(command=='lkg-recover')
         else:result=upgrade() if command=='upgrade' else finish(command=='recover')
         print(json.dumps(result))

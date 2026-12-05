@@ -1,3 +1,9 @@
+# ArgoSBX Fleet v1.2.68
+
+修复显式旧版 Stash（3.4/3.5 与 Mac 4.2 以下）拉取原统一订阅时携带 XHTTP 导致加载失败的问题，同时保持新版及无版本号请求完整节点。新增 Caddy 同源自建国内域名、国内 IP MRS 与 ChinaMax DOMAIN-SET 托管（含三版滚动与恢复），放宽标准规则源与 Shadowrocket 配置的同源校验，避免海外单源拉取超时。
+
+补充 223.5.5.5 引导直连、whoami.akamai.net 诊断分流、ff02::c/128 组播排除、国内 DNS 主备切换及 `119.29.29.29` 默认探针；为 US/JP Caddy 增加 `handle_errors` 静态 LKG 订阅缓存兜底，并支持多客户端格式与国家订阅巡检、接管主机 `udp_buffers` 识别、快照时间读取、加密离线备份校验与 systemd 失败 Webhook/Telegram 告警；同步提供可选的红果共享 CDN 重写扩展模块（默认不启用）。
+
 # ArgoSBX Fleet v1.2.67
 
 Mac 可与协调机的公网、Caddy 和 Sub-Store 原探针关联到同一批次。受保护来源可以声明国家集合，候选验收后复用原国家订阅地址。新机安装固定 cloudflared 2026.12.0 的双架构官方资产和校验摘要。

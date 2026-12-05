@@ -17,7 +17,7 @@ def _install_locked(archive,destination):
         tmp=Path(scratch)/'candidate';tmp.mkdir()
         with tarfile.open(archive) as t:
             members=t.getmembers()
-            if len(members)>100 or sum(m.size for m in members)>4*1024*1024:raise ValueError('Unexpected release size')
+            if len(members)>160 or sum(m.size for m in members)>8*1024*1024:raise ValueError('Unexpected release size')
             if any(not m.isfile() or m.name.startswith('/') or '..' in Path(m.name).parts for m in members):raise ValueError('Unsafe archive member')
             for m in members:
                 p=tmp/m.name;p.parent.mkdir(parents=True,exist_ok=True)

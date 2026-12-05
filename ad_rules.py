@@ -90,12 +90,12 @@ def github_rate_limit(error, now=None):
     return {'reason': 'github-rate-limited', 'retry_not_before': max(int(now), math.ceil(until))}
 
 
-def get(url, accept):
+def get(url, accept, max_bytes=MAX_BYTES):
     request = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': 'argosbx-fleet-rules'})
     for attempt in range(3):
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
-                body = response.read(MAX_BYTES + 1)
+                body = response.read(max_bytes + 1)
             break
         except urllib.error.HTTPError as error:
             limited = github_rate_limit(error)
@@ -114,7 +114,7 @@ def get(url, accept):
             delay = 0
         print(json.dumps({'event': 'ad-fetch-retry', 'attempt': attempt + 1, 'reason': reason}), file=sys.stderr)
         time.sleep(max(attempt + 1, delay))
-    if not body or len(body) > MAX_BYTES:
+    if not body or len(body) > max_bytes:
         raise ValueError('广告名单为空或超出大小限制')
     return body
 

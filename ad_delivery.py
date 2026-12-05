@@ -255,9 +255,9 @@ def verify(settings, api, snapshot, names=None):
         return dict(zip(labels, (check.result() for check in checks)))
 
 
-def read_state(raw):
+def read_state(raw, *, check_exclusions=True):
     state = json.loads(raw)
-    ad_rules.validate(state['snapshot'])
+    ad_rules.validate(state['snapshot'], check_exclusions=check_exclusions)
     routes = state['console_routes']
     if not routes or any(not re.fullmatch(ad_rules.DOMAIN, host) or target not in ('DIRECT', '日常线路')
                          for host, target in routes.items()):
@@ -329,7 +329,7 @@ def refresh(settings, seed=None, verify_only=False, progress=None):
     active = get(api, 'file', ad_rules.STATE_FILE)
     if active is None and seed is None:
         raise ValueError('缺少首次发布使用的现行名单')
-    previous = read_state(active['content'] if active else seed)
+    previous = read_state(active['content'] if active else seed, check_exclusions=verify_only)
     desired = console_routes()
     current = previous['snapshot']
     if verify_only:

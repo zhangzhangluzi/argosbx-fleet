@@ -46,6 +46,9 @@ def error_detail(error):
         prefix = '广告名单覆盖红果播放域名：'
         if message.startswith(prefix) and message[len(prefix):] in ad_rules.HONGGUO_PLAYBACK_SAMPLES:
             result.update(reason='playback-blocked', host=message[len(prefix):])
+        prefix = '广告名单覆盖抖音静态或接口域名：'
+        if message.startswith(prefix) and message[len(prefix):] in ad_rules.DOUYIN_RESOURCE_SAMPLES:
+            result.update(reason='douyin-resource-blocked', host=message[len(prefix):])
         for start, reason in (('广告名单变动超过', 'upstream-change-limit'),
                               ('广告名单缺少', 'missing-ad-sample'),
                               ('MRS 类型或条目数', 'mrs-validation'),

@@ -172,3 +172,35 @@ class AdRefreshTests(unittest.TestCase):
             setup_snap = ad_setup.candidate_snapshot('mihomo')
         for host in ad_rules.DOUYIN_RESOURCE_SAMPLES:
             self.assertFalse(ad_rules.matches(host, set(setup_snap['domains'].splitlines())), host)
+
+    def test_delivery_refresh_upgrades_legacy_state_with_excluded_douyin_domains(self):
+        legacy_domains = ('.applovin.com\n.doubleclick.net\n.sf3-ttcdn-tos.pstatp.com\n'
+                          + '\n'.join(ad_rules.EXTRA_ADS) + '\n')
+        legacy_snap = {
+            'revision': '1' * 40,
+            'domains': legacy_domains,
+            'domain_count': len(legacy_domains.splitlines()),
+            'domains_sha256': ad_rules.sha(legacy_domains.encode()),
+            'mrs_sha256': ad_rules.sha(ad_rules.MRS_MAGIC),
+            'mrs': ad_rules.base64.b64encode(ad_rules.MRS_MAGIC).decode(),
+        }
+        desired = ad_delivery.console_routes()
+        active = {'name': ad_rules.STATE_FILE,
+                  'content': json.dumps({'snapshot': legacy_snap, 'console_routes': desired})}
+        clean_domains = '.applovin.com\n.doubleclick.net\n' + '\n'.join(ad_rules.EXTRA_ADS) + '\n'
+        clean_snap = ad_rules.snapshot('1' * 40, clean_domains, ad_rules.MRS_MAGIC)
+        settings = {'backend_url': 'https://sub.example:8443/private', 'mihomo': '/usr/bin/mihomo'}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(ad_delivery, 'JOURNAL', Path(directory) / 'journal.json'), \
+                patch.object(ad_delivery, 'AD_JOURNAL', Path(directory) / 'ad-route-journal.json'), \
+                patch.object(ad_delivery, 'get', return_value=active), \
+                patch.object(ad_delivery, 'request'), \
+                patch.object(ad_delivery.publication, 'recover'), \
+                patch.object(ad_rules, 'refresh', return_value=clean_snap) as refreshed, \
+                patch.object(ad_delivery, 'publish', return_value={'native': {'FlClash/0.8.99': 35}}) as published:
+            with self.assertRaisesRegex(ValueError, '广告名单覆盖抖音静态或接口域名'):
+                ad_delivery.refresh(settings, verify_only=True)
+            result = ad_delivery.refresh(settings, verify_only=False)
+        self.assertTrue(result['changed'])
+        refreshed.assert_called_once()
+        published.assert_called_once()

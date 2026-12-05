@@ -212,7 +212,7 @@ def refresh(previous, mihomo):
     return compile_snapshot(revision, '\n'.join(sorted(entries)) + '\n', mihomo)
 
 
-def validate(snapshot):
+def validate(snapshot, *, check_exclusions=True):
     if not re.fullmatch(REF, snapshot['revision']):
         raise ValueError('广告快照版本无效')
     domains = snapshot['domains']
@@ -223,12 +223,13 @@ def validate(snapshot):
             or len(rows) != snapshot['domain_count']
             or sha(domains.encode()) != snapshot['domains_sha256']):
         raise ValueError('广告快照的文本名单校验失败')
-    for host in HONGGUO_PLAYBACK_SAMPLES:
-        if matches(host, entries):
-            raise ValueError('广告名单覆盖红果播放域名：' + host)
-    for host in DOUYIN_RESOURCE_SAMPLES:
-        if matches(host, entries):
-            raise ValueError('广告名单覆盖抖音静态或接口域名：' + host)
+    if check_exclusions:
+        for host in HONGGUO_PLAYBACK_SAMPLES:
+            if matches(host, entries):
+                raise ValueError('广告名单覆盖红果播放域名：' + host)
+        for host in DOUYIN_RESOURCE_SAMPLES:
+            if matches(host, entries):
+                raise ValueError('广告名单覆盖抖音静态或接口域名：' + host)
     try:
         mrs = base64.b64decode(snapshot['mrs'], validate=True)
     except binascii.Error:

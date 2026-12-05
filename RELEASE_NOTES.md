@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.72
+
+修复存量环境从旧版广告快照（含新增剔除项如 `.sf3-ttcdn-tos.pstatp.com` 等）直接执行 `ad_delivery.refresh` 时在读取旧 `fleet-ad-state` 阶段提前报错的问题；读取旧状态仅在 `verify` 模式强制检查新增排除规则，正常刷新流程允许平滑过滤并重新编译校验新快照后发布；`ad_monitor` 同步增加 `douyin-resource-blocked` 失败原因归因。
+
 # ArgoSBX Fleet v1.2.71
 
 广告规则编译流程新增抖音／字节共享静态资源与核心接口误杀剔除（`.sf3-ttcdn-tos.pstatp.com`、`.i.snssdk.com`、`.bds.snssdk.com`），并在快照校验加入对应保护样本，防止上游日更回弹继续误拦抖音表情包；同步修复 `ad_setup` 检测模板单元 `@.` 属性时的 systemd 查询参数。

@@ -99,6 +99,32 @@ def validate(data):
         check(sha256, r'[0-9a-f]{64}', 'subscription.protected_sources SHA256')
     if sources.intersection(protected):
         raise ValueError('受保护订阅源不能同时由服务器清单生成')
+    protected_countries = data['subscription'].get('protected_countries', {})
+    if not isinstance(protected_countries, dict):
+        raise ValueError('受保护国家集合须按国家代码登记')
+    declared_sources, declared_prefixes = set(), set(names)
+    country_labels = dict(regions)
+    for code, country in protected_countries.items():
+        check(code, r'[A-Z]{2}', 'protected_countries country')
+        if not isinstance(country, dict) or set(country) != {'label', 'sources', 'node_prefixes'}:
+            raise ValueError('受保护国家集合需要显示名称、来源和节点前缀')
+        label, members, prefixes = (country[k] for k in ('label', 'sources', 'node_prefixes'))
+        check(label, r'[^,=\[\]#;\r\n]{1,40}', 'protected_countries label')
+        if (code in country_labels and country_labels[code] != label
+                or any(other != code and value == label for other, value in country_labels.items())):
+            raise ValueError('受保护国家的显示名称与清单冲突')
+        country_labels[code] = label
+        for values, existing, pattern in ((members, declared_sources, r'[a-zA-Z0-9_-]{1,64}'),
+                                          (prefixes, declared_prefixes, r'[a-zA-Z][a-zA-Z0-9]{0,31}')):
+            if not isinstance(values, list) or not values:
+                raise ValueError('受保护国家的来源和节点前缀需要非空列表')
+            for value in values:
+                check(value, pattern, 'protected_countries member')
+                if value in existing:
+                    raise ValueError('受保护国家的来源或前缀重复')
+                existing.add(value)
+        if not set(members) <= protected.keys():
+            raise ValueError('国家集合只能引用已登记的受保护订阅源')
     external_hosts = data.get('external_hosts', {})
     if not isinstance(external_hosts, dict):
         raise ValueError('external_hosts 必须按主机 ID 登记')

@@ -62,11 +62,11 @@ def check_body(body, minimum_by_prefix):
     return checked_profile(body, minimum_by_prefix)[1]
 
 
-def measure(config, path, batch=None):
+def measure(config, path, batch=None, *, timeout=12):
     local = path == 'sub-store'
     url = backend_url(config['substore_url']) if local else config['url']
     args = ['curl', '--disable', '--silent', '--noproxy', '*', '--proto', '=http' if local else '=https',
-            '--connect-timeout', '5', '--max-time', '12', '--max-filesize', str(MAX_BODY),
+            '--connect-timeout', str(min(5, timeout)), '--max-time', str(timeout), '--max-filesize', str(MAX_BODY),
             '--user-agent', 'FlClash/0.8.99', '--write-out', WRITE_OUT, '--config', '-']
     if path == 'caddy-origin':
         origin = urlsplit(url)
@@ -77,7 +77,7 @@ def measure(config, path, batch=None):
         result['batch'] = batch
     try:
         probe = subprocess.run(args, input=('url = '+json.dumps(url)+'\n').encode(),
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=13)
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
         status, verify, *times = summary.decode('ascii').split()
         timings = dict(zip(TIMINGS, map(float, times), strict=True))

@@ -15,6 +15,9 @@ node_hosts=host_map(inventory)
 specs={s['id']:s for s in inventory['servers']}
 countries={s['country']:s['country_name'] for s in specs.values()}
 country_prefixes={label:[s['name'] for s in specs.values() if s['country']==code] for code,label in countries.items()}
+protected_countries=inventory['subscription'].get('protected_countries', {})
+for country in protected_countries.values():
+    country_prefixes.setdefault(country['label'], []).extend(country['node_prefixes'])
 purpose_groups=['地区-'+countries[c] for c in inventory['purpose_order']]
 subscriptions=[]
 for country,server in specs.items():
@@ -101,8 +104,13 @@ if ad_snapshot:
 else:
     files.insert(0,{'name':'shadowrocket-ads','displayName':'Shadowrocket · 广告域名集','source':'remote','url':'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.list','process':[{'type':'Script Operator','args':{'mode':'script','content':(root/'templates/shadowrocket-ads.js').read_text()}}]})
 payload={'subscriptions':subscriptions,'collections':[{'name':'all','displayName':' · '.join(countries.values()),'subscriptions':[s['subscription']['name'] for s in specs.values()],'process':[]}],'files':files}
-payload['collections'] += [{'name':'shadowrocket-'+code.lower(),'displayName':'ArgoSBX · '+label,'subscriptions':[s['subscription']['name'] for s in specs.values() if s['country']==code],'process':[]} for code,label in countries.items()]
-export_processor={'type':'Response Transformer','customName':'FlClash / Stash 完整配置导出','args':{'mode':'script','content':(root/'flclash-response-transformer.js').read_text().replace('CF_HOSTS',json.dumps(list(dict.fromkeys([s['domains']['cf'] for s in specs.values() if s['domains']['cf']]+[p['sni'] for s in specs.values() for i,p in s.get('protocols',{}).items() if protocol_type(i,p) in ('cf','xhttp') and p['enabled']])))).replace('PROFILE_TITLES',json.dumps({'all':'ArgoSBX '+'-'.join(countries),**{'shadowrocket-'+code.lower():'ArgoSBX '+code for code in countries},**{s['subscription']['name']:'ArgoSBX '+s['name'] for s in specs.values()}},ensure_ascii=False)),'arguments':{'profile':'clash','stash_profile':'stash'}}}
+collection_labels = {**countries, **{code: item['label'] for code, item in protected_countries.items()}}
+for code, label in collection_labels.items():
+    members = [s['subscription']['name'] for s in specs.values() if s['country'] == code]
+    members.extend(protected_countries.get(code, {}).get('sources', []))
+    payload['collections'].append({'name':'shadowrocket-'+code.lower(),'displayName':'ArgoSBX · '+label,
+                                   'subscriptions':members,'process':[]})
+export_processor={'type':'Response Transformer','customName':'FlClash / Stash 完整配置导出','args':{'mode':'script','content':(root/'flclash-response-transformer.js').read_text().replace('CF_HOSTS',json.dumps(list(dict.fromkeys([s['domains']['cf'] for s in specs.values() if s['domains']['cf']]+[p['sni'] for s in specs.values() for i,p in s.get('protocols',{}).items() if protocol_type(i,p) in ('cf','xhttp') and p['enabled']])))).replace('PROFILE_TITLES',json.dumps({'all':'ArgoSBX '+'-'.join(countries),**{'shadowrocket-'+code.lower():'ArgoSBX '+code for code in collection_labels},**{s['subscription']['name']:'ArgoSBX '+s['name'] for s in specs.values()}},ensure_ascii=False)),'arguments':{'profile':'clash','stash_profile':'stash'}}}
 export_processor['args']['content']=stash_compat+'\n'+export_processor['args']['content']
 payload['collections'][0]['process'].append(stash_refresh.unified_export(export_processor, 'all'))
 for item in payload['subscriptions']+payload['collections'][1:]:

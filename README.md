@@ -60,6 +60,8 @@ python3 servers.py publish
 
 已有独立维护的真实来源可在 0600 清单的 `subscription.protected_sources` 中登记为 `{源名称: 对象 SHA-256}`。摘要由新版发布器的 `servers.digest()` 对同一后端 `get(config, 'sub', name)` 的原生 API 对象计算，清单只保存引用。接管时保留现有来源顺序和处理器。先验证临时对象的三个客户端导出、国家入口和全部受保护节点，再核对原集合和摘要。线上来源缺失、存在未登记成员或对象漂移时停止。改变成员或策略需先核对线上差异并作为单独的发布迁移处理。
 
+受保护来源可在私有清单的 `subscription.protected_countries` 登记国家订阅。以台湾为例，`{"TW":{"label":"台湾","sources":["example-tw"],"node_prefixes":["TW"]}}` 使用已经登记在 `protected_sources` 的来源，并引用现有节点的命名首段。发布先验证同一来源的候选配置，再补齐 `shadowrocket-tw`，沿用原统一地址的 `format=shadowrocket-tw`。已有同成员的正式集合会继续使用现行处理器，成员发生意外变化时发布停止。初始化新机时 cloudflared 固定使用 2026.12.0 的校验资产。
+
 Sub-Store 的 `/download/collection/all` 和单服务器导出按客户端返回完整配置。FlClash 使用 Clash 模板，Stash 使用包含分组、分流、DNS 和去广告的 Stash 模板。可用 `target=Stash` 指定格式，URL 路径中的目标优先于查询参数和 User-Agent。原统一订阅 `all` 的通用下载和 `/api/file/stash` 对所有 Stash 版本交付同一份完整配置，包含 XHTTP 和 VLESS Encryption。Stash 3.4/3.5 无法使用 XHTTP。单机和独立七地区订阅继续按版本使用兼容集合，分组随实际节点重建。Stash 文件响应保留 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`。[Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)
 
 发布前后同时校验文件与通用下载，检查原统一订阅的新旧 Stash 完整输出、单机兼容集合和 FlClash 输出。发布验收检查服务端交付的配置。
@@ -215,6 +217,8 @@ XHTTP 的客户端复用配置写在该入站的 `client.reuse-settings`，导�
 ## 订阅路径与来源健康
 
 美国协调机的订阅健康任务给公网、Caddy 和 Sub-Store 环回读回写同一批次号。比较 DNS、TCP、TLS、首字节、总耗时和配置内容。环回 Sub-Store 路径由原私有探针配置的 `substore_url` 指定，只允许本机 3001 的既有 Clash 输出。
+
+从当前 Mac 路径调查偶发超时时，可用已有 Fleet 清单和 SSH 身份运行 `python3 -B paired_subscription_health.py /path/to/servers.json --rounds 24 --interval 15 --timeout 6`。每行报告关联 Mac 公网、美国公网、Caddy 和 Sub-Store 的同一批次，包含阶段耗时和成功时的配置摘要。此命令使用既有探针配置，输出不含订阅地址、节点配置和凭据。
 
 在持有原订阅权限的协调机可执行 `python3 -B /opt/argosbx-fleet/current/local_source.py stage`。它复用私有导出，通过 Caddy 回环和现有 TLS 路由取源，验证候选节点后只更新本机的来源 URL。核对原统一和各国家订阅、原 Caddy 进程与服务后执行 `commit`，读回异常执行 `recover`。暂存阶段有短期自动恢复，维持 Caddy 热加载。
 

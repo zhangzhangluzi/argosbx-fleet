@@ -21,7 +21,7 @@ from fleet import WORKSPACE, STATE, read, active_config
 
 WORK = Path(__file__).resolve().parent
 PLAN = STATE/'server-plan.json'
-VALIDATION_VERSION = 7
+VALIDATION_VERSION = 8
 
 
 from storage import save, lock
@@ -124,12 +124,26 @@ def preserve_profile_objects(config, payload, live):
     # These production renderers can contain scoped repairs absent from the
     # generated template. A reference-only adoption reuses them verbatim.
     payload['collections'][0] = live
+    configured = {'shadowrocket-'+code.lower() for code in config['subscription'].get('protected_countries', {})}
+    missing = set()
     for key, kind, start in (('subscriptions', 'sub', 0), ('collections', 'collection', 1), ('files', 'file', 0)):
         for index in range(start, len(payload[key])):
-            original = get(config, kind, payload[key][index]['name'])
+            candidate = payload[key][index]
+            original = get(config, kind, candidate['name'])
+            managed = kind == 'collection' and candidate['name'] in configured
+            if managed and original is None:
+                missing.add(candidate['name'])
+                continue
             if original is None:
                 raise ValueError('受保护发布的线上策略对象缺失')
+            if managed:
+                members = original.get('subscriptions')
+                expected = candidate['subscriptions']
+                if (not isinstance(members, list) or len(members) != len(expected)
+                        or set(members) != set(expected)):
+                    raise ValueError('受保护国家集合的线上来源与清单不同')
             payload[key][index] = original
+    return missing
 
 
 def prepare(config,owner=None):
@@ -144,8 +158,7 @@ def prepare(config,owner=None):
     verify_protected_sources(config)
     payload=generate(config)
     check_collection_sources(config, payload['collections'][0], live_all)
-    if protected:
-        preserve_profile_objects(config, payload, live_all)
+    missing_countries = preserve_profile_objects(config, payload, live_all) if protected else set()
     native_preflight(config)
     snapshot = ad_rules.load(config)
     if snapshot:
@@ -154,7 +167,8 @@ def prepare(config,owner=None):
     for key,kind in [('subscriptions','sub'),('collections','collection'),('files','file')]:
         for candidate in payload[key]:
             before=get(config,kind,candidate['name'])
-            if protected and before != candidate:
+            create_country = kind == 'collection' and candidate['name'] in missing_countries and before is None
+            if protected and before != candidate and not create_country:
                 raise ValueError('读取计划时受保护策略对象已改变')
             after=copy.deepcopy(before or {}); after.update(candidate)
             items.append({'kind':kind,'name':candidate['name'],'before':before,'after':after})
@@ -162,12 +176,15 @@ def prepare(config,owner=None):
     if snapshot:
         plan['ad_rules_sha256']=digest(snapshot)
     # Validate in isolated native Sub-Store objects before changing production.
-    plan['rendered_sha256']=stage(config, payload,owner=owner) if owner else stage(config,payload)
+    options = {'owner': owner} if owner else {}
+    if missing_countries:
+        options['missing_countries'] = missing_countries
+    plan['rendered_sha256']=stage(config, payload, **options)
     save(PLAN,plan)
     return plan
 
 
-def stage(config, payload,owner=None):
+def stage(config, payload,owner=None, *, missing_countries=()):
     import secrets
     import yaml
     protected = config['subscription'].get('protected_sources', {})
@@ -175,12 +192,14 @@ def stage(config, payload,owner=None):
         check_collection_sources(config, payload['collections'][0], get(config, 'collection', 'all'))
         verify_protected_sources(config)
     protected_nodes = set()
+    protected_names = {}
     for name in protected:
         raw = request(config, '/download/'+name+'?target=ClashMeta&noCache=true', raw=True)
         names = [node['name'] for node in yaml.safe_load(raw)['proxies']]
         if not names or len(set(names)) != len(names) or protected_nodes.intersection(names):
             raise ValueError('受保护订阅源的原生节点缺失或重名')
         protected_nodes.update(names)
+        protected_names[name] = set(names)
     journal=publication.begin(STAGING,config,digest,owner=owner)
     prefix='server-check-'+secrets.token_hex(5)
     created=journal['temporary']
@@ -243,13 +262,14 @@ def stage(config, payload,owner=None):
                 live_raw = (stash_file(config,'stash','Stash/3.6.0') if source['name']=='stash'
                             else request(config,'/api/file/clash',raw=True))
                 check_equivalent_profile(value,yaml.safe_load(live_raw),'受保护统一配置')
-            if source['name']=='clash' and external_names:
+            if source['name']=='clash' and (external_names or missing_countries):
                 for native_source in payload['subscriptions']:
                     native_raw=request(config,'/download/'+aliases[native_source['name']]+'?target=ClashMeta',raw=True,user_agent='FlClash/0.8.99')
                     standalone=yaml.safe_load(native_raw)
                     native_names_by_source[native_source['name']]={n['name'] for n in standalone['proxies']}
                 native_names_all=set().union(*native_names_by_source.values())
-                rendered['external-native-names']=json.dumps(sorted(native_names_all),ensure_ascii=False)
+                if external_names:
+                    rendered['external-native-names']=json.dumps(sorted(native_names_all),ensure_ascii=False)
             if expected and ((set(names)&native_names_all)!=(set(expected)&native_names_all) if external_names else names!=expected):
                 raise ValueError('两种客户端自建节点名称不一致')
             expected=names
@@ -311,7 +331,10 @@ def stage(config, payload,owner=None):
             creating('collection',col['name']);request(config,'/api/collections',col,'POST')
             prefixes=[s['name'] for s in active_config(config)['servers'] if s['subscription']['name'] in country['subscriptions']]
             native_names=None
-            if external_names:
+            if country['name'] in missing_countries:
+                names_by_source = {**native_names_by_source, **protected_names}
+                native_names = set().union(*(names_by_source[sub] for sub in country['subscriptions']))
+            elif external_names and not protected:
                 native_names=set()
                 for sub in country['subscriptions']:
                     native_names.update(native_names_by_source[sub])
@@ -321,7 +344,7 @@ def stage(config, payload,owner=None):
                 value=yaml.safe_load(raw)
                 full=json.loads((STATE/('validated-'+('stash' if target=='Stash' else 'clash')+'.json')).read_text())
                 expected=stash_expected_profile(full,key=='download-stash-modern') if target=='Stash' else full
-                if protected:
+                if protected and country['name'] not in missing_countries:
                     live_raw=request(config,'/download/collection/'+country['name']+'?target='+target,raw=True,user_agent=ua)
                     expected=yaml.safe_load(live_raw)
                 else:
@@ -506,11 +529,18 @@ def verify_published(config,plan):
         value=yaml.safe_load(raw)
         check_profile(value)
         if digest(value)!=wanted:raise ValueError('国家完整配置与已校验计划不符：'+name+'/'+case)
+    public=config['subscription']['public_url']
+    protected_country_names = {'shadowrocket-'+code.lower() for code in config['subscription'].get('protected_countries', {})}
     for name,wanted in plan['rendered_sha256'].items():
         if not name.startswith('shadowrocket-') or name in ('shadowrocket-config','shadowrocket-ads'):continue
         value=request(config,'/download/collection/'+name+'?target=URI',raw=True)
         if digest(value)!=wanted:raise ValueError('国家订阅与已校验计划不符：'+name)
-    public=config['subscription']['public_url']
+        if name in protected_country_names:
+            target=urlsplit(public)
+            query=[(k,v) for k,v in parse_qsl(target.query,keep_blank_values=True) if k!='format']
+            url=target._replace(query=urlencode(query+[('format',name)])).geturl()
+            if read_public(url,'Shadowrocket/2.2.70').strip()!=value.strip():
+                raise ValueError('原国家订阅公网回读与已验证来源不符：'+name)
     value=yaml.safe_load(read_public(public,'FlClash/0.8.99'))
     direct=yaml.safe_load(request(config,'/api/file/clash',raw=True))
     if external:compare_dynamic(value,direct)
@@ -608,6 +638,7 @@ def sync_retired_countries(config):
     from fleet import ssh_args
     from lease import reachable_ssh_args
     active={s['country'] for s in config['servers'] if s.get('status','active')=='active'}
+    active.update(config['subscription'].get('protected_countries', {}))
     retired=sorted({s['country'] for s in config['servers'] if s.get('status','active')=='pending'}-active)
     ident=config.get('coordinator')
     if not ident:return {'status':'not_configured'}

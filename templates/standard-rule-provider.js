@@ -11,7 +11,7 @@ const expected = [
   ['china-console','DIRECT','DOMAIN,e.qq.com,'],
   ['foreign-console','日常线路','DOMAIN,r.applovin.com,'],
   ['dns-direct','DIRECT','IP-CIDR,223.6.6.6/32,'],
-  ['dns-proxy-1','日常线路','DOMAIN,dns.alidns.com,'],
+  ['dns-proxy-1','日常线路','DOMAIN,dot.pub,'],
   ['google-dns','AI线路','IP-CIDR,8.8.8.8/32,'],
   ['dns-proxy-2','日常线路','IP-CIDR,119.29.29.29/32,'],
   ['telegram','Telegram','DOMAIN-SUFFIX,telegram.org,'],

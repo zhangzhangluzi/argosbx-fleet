@@ -27,7 +27,7 @@ def fixture():
         *['DOMAIN,'+domain+',DIRECT' for domain in DOMESTIC_BUSINESS_HOSTS],
         'DOMAIN,r.applovin.com,日常线路',
         'IP-CIDR,223.6.6.6/32,DIRECT,no-resolve', 'IP-CIDR,223.5.5.5/32,DIRECT,no-resolve',
-        'DOMAIN,dns.alidns.com,日常线路',
+        'DOMAIN,dns.alidns.com,DIRECT', 'DOMAIN,doh.pub,DIRECT', 'DOMAIN,dot.pub,日常线路',
         'IP-CIDR,1.1.1.1/32,日常线路,no-resolve', 'IP-CIDR,8.8.8.8/32,AI线路,no-resolve',
         'IP-CIDR,119.29.29.29/32,日常线路,no-resolve', 'DOMAIN-SUFFIX,telegram.org,Telegram',
         'RULE-SET,广告域名,去广告', 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
@@ -52,6 +52,14 @@ def render(part, source):
 
 
 class StandardRuleProviderTest(unittest.TestCase):
+    def test_alidns_hostname_is_exported_with_direct_bootstrap(self):
+        profile = fixture()
+        direct = render('dns-direct', profile)['$content'].splitlines()
+        proxied = render('dns-proxy-1', profile)['$content'].splitlines()
+        self.assertIn('DOMAIN,dns.alidns.com', direct)
+        self.assertIn('DOMAIN,dot.pub', proxied)
+        self.assertNotIn('DOMAIN,dns.alidns.com', proxied)
+
     def test_combined_business_rules_are_exact_and_fail_closed(self):
         profile=fixture()
         output=render('business-all',profile)['$content'].splitlines()

@@ -49,7 +49,7 @@ REMOTE_CONTROL_DOMAINS = [
 ]
 REMOTE_CONTROL_PROCESS = r'(?i)^(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*$'
 REMOTE_CONTROL_RULE = 'PROCESS-NAME-REGEX,' + REMOTE_CONTROL_PROCESS + ',DIRECT'
-DNS_DOMAINS = ['dns.alidns.com', 'doh.pub', 'dot.pub', 'dns.google',
+DNS_DOMAINS = ['doh.pub', 'dot.pub', 'dns.google',
                'cloudflare-dns.com', 'one.one.one.one', 'dns.quad9.net']
 DNS_IPS = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4',
            '119.29.29.29', '9.9.9.9', '149.112.112.112']
@@ -95,6 +95,7 @@ def guarded_rules(original, tailscale=None):
     guards += ['DOMAIN-SUFFIX,'+d+',日常线路' for d in DIAGNOSTIC_DOMAINS]
     guards += console_rules(console_routes())
     guards += ['IP-CIDR,' + ip + '/32,DIRECT,no-resolve' for ip in BOOTSTRAP_IPS]
+    guards.append('DOMAIN,dns.alidns.com,DIRECT')
     guards += ['DOMAIN,' + d + ',日常线路' for d in DNS_DOMAINS]
     guards += ['IP-CIDR,' + ip + '/32,日常线路,no-resolve' for ip in DNS_IPS]
     guards += ['IP-CIDR6,' + ip + '/128,日常线路,no-resolve' for ip in DNS_IPV6]

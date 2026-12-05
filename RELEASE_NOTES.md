@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.70
+
+AliDNS 的精确域名 `dns.alidns.com` 与两个引导 IP 一起直连，完整订阅与独立规则转换的策略一致。
+
 # ArgoSBX Fleet v1.2.69
 
 统一订阅在上游返回 5xx 或连接失败时，可由原认证路径返回最后一份已校验快照。既有健康检查支持刷新旧版 Stash、Shadowrocket 策略和国家订阅，缓存回退不会被误记为成功刷新。

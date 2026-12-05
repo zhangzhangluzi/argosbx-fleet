@@ -125,5 +125,13 @@ class RuleOptimizationTests(unittest.TestCase):
             for ip in policy.BOOTSTRAP_IPS:
                 self.assertIn(f'IP-CIDR,{ip}/32,DIRECT,no-resolve', rules)
                 self.assertNotIn(f'IP-CIDR,{ip}/32,日常线路,no-resolve', rules)
+            self.assertEqual(rules.count('DOMAIN,dns.alidns.com,DIRECT'), 1)
+            self.assertNotIn('DOMAIN,dns.alidns.com,日常线路', rules)
             self.assertIn('DOMAIN-SUFFIX,whoami.akamai.net,日常线路', rules)
             self.assertLess(rules.index('DOMAIN-SUFFIX,whoami.akamai.net,日常线路'), rules.index('RULE-SET,国内域名,DIRECT'))
+
+    def test_alidns_replaces_the_stale_exact_rule_without_moving_other_doh(self):
+        output = policy.guarded_rules(['DOMAIN,dns.alidns.com,日常线路', 'MATCH,日常线路'])
+        self.assertEqual([rule for rule in output if rule.startswith('DOMAIN,dns.alidns.com,')],
+                         ['DOMAIN,dns.alidns.com,DIRECT'])
+        self.assertIn('DOMAIN,dot.pub,日常线路', output)

@@ -117,6 +117,33 @@ class RuleOptimizationTests(unittest.TestCase):
         self.assertLess(text.index('DOMAIN-SUFFIX,telegram.dog,Telegram'), text.index('GEOIP,CN,DIRECT'))
         self.assertIn('ff02::c/128', text)
 
+    def test_douyin_comment_dns_and_direct_are_exact_and_ordered_after_ads(self):
+        host = 'aweme.snssdk.com'
+        direct = f'DOMAIN,{host},DIRECT'
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                profile = self.profile(client)
+                rules = profile['rules']
+                dns = profile['dns']['nameserver-policy']
+                expected = [url + ('#DIRECT' if client == 'clash' else '') for url in policy.DOMESTIC_RESOLVERS]
+                self.assertEqual(dns[host], expected)
+                self.assertEqual({key for key in dns if key.endswith('snssdk.com')}, {host})
+                self.assertEqual([r for r in rules if 'snssdk.com,' in r], [direct])
+                self.assertLess(rules.index('RULE-SET,广告域名,去广告'), rules.index(direct))
+                self.assertLess(rules.index(direct), rules.index('RULE-SET,国内域名,DIRECT'))
+                rules.insert(0, f'DOMAIN,{host},日常线路')
+                self.assertEqual(policy.douyin_comment_rules(rules), rules[1:])
+
+        src = (ROOT/'templates/base-shadowrocket.conf').read_text()
+        ads_url = 'https://sub.example/ads'
+        text = policy.harden_shadowrocket(src, hosts={}, ads_url=ads_url)
+        self.assertEqual([line for line in text.splitlines() if 'snssdk.com' in line], [direct])
+        self.assertLess(text.index(f'DOMAIN-SET,{ads_url},REJECT'), text.index(direct))
+        self.assertLess(text.index(direct), text.index('GEOIP,CN,DIRECT'))
+        self.assertIn('dns-server = ' + policy.LOCAL_DOH + '\n', text)
+        self.assertIn('fallback-dns-server = ' + policy.BACKUP_LOCAL_DOH + '\n', text)
+        self.assertIn('dns-direct-system = false\n', text)
+
     def test_bootstrap_ips_direct_and_whoami_diagnostic_proxy(self):
         self.assertIn('whoami.akamai.net', DIAGNOSTIC_DOMAINS)
         for client in ('clash', 'stash'):

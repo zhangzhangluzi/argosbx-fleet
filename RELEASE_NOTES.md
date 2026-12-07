@@ -1,3 +1,9 @@
+# ArgoSBX Fleet v1.2.73
+
+统一 Gemini、NotebookLM、Google AI Studio 和 Gemini API 的订阅分流。FlClash、Stash 将这些域名的 DNS 查询交给日常线路，Shadowrocket 同样使用日常出站。其他 AI 服务继续使用 AI 线路。
+
+抖音评论相关的 `aweme.snssdk.com` 使用国内 DNS 和精确直连。广告规则优先匹配，域名后缀及其他抖音接口沿用原规则。
+
 # ArgoSBX Fleet v1.2.72
 
 修复存量环境从旧版广告快照（含新增剔除项如 `.sf3-ttcdn-tos.pstatp.com` 等）直接执行 `ad_delivery.refresh` 时在读取旧 `fleet-ad-state` 阶段提前报错的问题；读取旧状态仅在 `verify` 模式强制检查新增排除规则，正常刷新流程允许平滑过滤并重新编译校验新快照后发布；`ad_monitor` 同步增加 `douyin-resource-blocked` 失败原因归因。

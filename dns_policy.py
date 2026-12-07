@@ -6,8 +6,8 @@ from pathlib import Path
 
 
 from fleet import host_map
-from routing_policy import (AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS, OVERSEAS_DOMAINS,
-                            TELEGRAM_DOMAINS, ai_rules, overseas_rules,
+from routing_policy import (AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS, GOOGLE_AI_DOMAINS,
+                            OVERSEAS_DOMAINS, TELEGRAM_DOMAINS, ai_rules, google_daily_rules, overseas_rules,
                             prioritize_lan_direct, protect_udp_fallback, telegram_rules)
 
 BOOTSTRAP = ['https://223.5.5.5/dns-query', 'https://223.6.6.6/dns-query']
@@ -19,6 +19,7 @@ STASH_TELEGRAM_IPS = ('9.9.9.10', '149.112.112.10')
 STASH_TELEGRAM_DNS = [f'https://{ip}/dns-query' for ip in STASH_TELEGRAM_IPS]
 # Only stable, self-owned origin addresses are pinned; CDN ingress remains dynamic.
 FEISHU = ['feishu.cn','feishucdn.com']
+DOUYIN_COMMENT_HOST = 'aweme.snssdk.com'
 # Exact login, console, and report hosts. SDK and tracking hosts have separate rules.
 BUSINESS_CONSOLES = [
     'ads.applovin.com', 'ads.tiktok.com',
@@ -82,6 +83,19 @@ def console_dns(client, routes):
             for host, route in routes.items()}
 
 
+def douyin_comment_rules(rules):
+    prefix = f'DOMAIN,{DOUYIN_COMMENT_HOST},'
+    rules = [rule for rule in rules if not rule.startswith(prefix)]
+    domestic_sites = 'DOMAIN-SUFFIX,cn,DIRECT'
+    if domestic_sites in rules:
+        # Keep the rule in the domestic site block, after the ad classifier.
+        index = rules.index(domestic_sites) + 1
+    else:
+        index = next((i for i, rule in enumerate(rules)
+                      if rule.startswith(('RULE-SET,国内域名,', 'GEOIP,CN,', 'MATCH,', 'FINAL,'))), len(rules))
+    return rules[:index] + [prefix + 'DIRECT'] + rules[index:]
+
+
 def guarded_rules(original, tailscale=None):
     guards = ['DST-PORT,53,REJECT', 'DST-PORT,853,日常线路']
     if tailscale:
@@ -104,6 +118,18 @@ def guarded_rules(original, tailscale=None):
     return guards + [r for r in original if ','.join(r.split(',')[:2]) not in managed]
 
 
+def use_google_daily(config, client):
+    """Move only the existing Google AI routes and DNS overrides."""
+    config['rules'] = google_daily_rules(config['rules'])
+    policy = config['dns']['nameserver-policy']
+    resolvers = [url + ('#日常线路' if client == 'clash' else '') for url in REMOTE]
+    for host in GOOGLE_AI_DOMAINS:
+        policy['+.' + host] = list(resolvers)
+        if host in policy:
+            policy[host] = list(resolvers)
+    return config
+
+
 def update_profile_policy(config, client):
     """Apply app DNS and UDP policy while preserving other rendered settings."""
     dns = config['dns']
@@ -111,6 +137,7 @@ def update_profile_policy(config, client):
     local = [u + ('#DIRECT' if client == 'clash' else '') for u in DOMESTIC_RESOLVERS]
     for key in ('+.cn', 'rule-set:国内域名', *('+.' + d for d in FEISHU + REMOTE_CONTROL_DOMAINS)):
         policy[key] = list(local)
+    policy[DOUYIN_COMMENT_HOST] = list(local)
     if client == 'clash':
         dns['direct-nameserver'] = list(local)
         ai = [u + '#AI线路' for u in REMOTE]
@@ -128,8 +155,8 @@ def update_profile_policy(config, client):
         if client == 'stash':
             at = rules.index(DOMESTIC_DOH_ROUTE)
             rules[at:at] = STASH_TELEGRAM_DNS_RULES
-    config['rules'] = protect_udp_fallback(rules)
-    return config
+    config['rules'] = protect_udp_fallback(douyin_comment_rules(rules))
+    return use_google_daily(config, client)
 
 
 def harden_config(original, client, hosts=None, tailscale=None):
@@ -201,7 +228,8 @@ def update_shadowrocket_policy(content):
     end = len(content) if end < 0 else end
     rules = [DOMESTIC_DOH_ROUTE if rule == 'DOMAIN,doh.pub,日常线路' else rule
              for rule in content[start:end].split('\n')]
-    return content[:start] + '\n'.join(telegram_rules(ai_rules(rules))) + content[end:]
+    rules = douyin_comment_rules(telegram_rules(ai_rules(rules)))
+    return content[:start] + '\n'.join(google_daily_rules(rules)) + content[end:]
 
 
 def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, china_url=None):

@@ -8,9 +8,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import dns_policy
+from routing_policy import GOOGLE_AI_DOMAINS
 
-ADDED = ('notebooklm.google', 'notebook.google', 'copilot.microsoft.com',
-         'copilot.com', 'copilot.cloud.microsoft', 'grok.com', 'grok.x.ai',
+ADDED = ('copilot.microsoft.com', 'copilot.com', 'copilot.cloud.microsoft', 'grok.com', 'grok.x.ai',
          'accounts.x.ai', 'api.x.ai', 'console.x.ai')
 
 
@@ -32,12 +32,38 @@ class AiRoutingTests(unittest.TestCase):
             fallback = 'GEOIP,CN,DIRECT' if client == 'shadowrocket' else 'RULE-SET,国内IP,DIRECT'
             for host in ADDED:
                 self.assertLess(rules.index('DOMAIN-SUFFIX,'+host+',AI线路'), rules.index(fallback), client)
-            # Preserve pre-existing AI entries and Google Play's independent path.
-            self.assertIn('DOMAIN-SUFFIX,notebooklm.google.com,AI线路', rules)
+            for host in GOOGLE_AI_DOMAINS:
+                route = f'DOMAIN-SUFFIX,{host},日常线路'
+                self.assertEqual(rules.count(route), 1, (client, host))
+                self.assertLess(rules.index(route), rules.index(fallback), (client, host))
+                self.assertNotIn(f'DOMAIN-SUFFIX,{host},AI线路', rules)
             self.assertIn('DOMAIN-SUFFIX,chatgpt.com,AI线路', rules)
             self.assertIn('DOMAIN-SUFFIX,googleapis.cn,日常线路', rules)
             if client != 'shadowrocket':
                 self.assertLess(rules.index('RULE-SET,广告域名,去广告'), rules.index('DOMAIN-SUFFIX,grok.com,AI线路'))
+
+    def test_google_dns_migration_preserves_other_ai_and_exact_dns(self):
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                base = yaml.safe_load((ROOT/'templates'/('base-'+client+'.yaml')).read_text())
+                profile = dns_policy.harden_config(base, client, hosts={})
+                dns = profile['dns']['nameserver-policy']
+                expected = [url + ('#日常线路' if client == 'clash' else '') for url in dns_policy.REMOTE]
+                for host in GOOGLE_AI_DOMAINS:
+                    self.assertEqual(dns['+.' + host], expected)
+                unaffected = {k: v for k, v in dns.items() if k.removeprefix('+.') not in GOOGLE_AI_DOMAINS}
+                old_dns = dns['+.chatgpt.com']
+                for host in GOOGLE_AI_DOMAINS:
+                    dns['+.' + host] = old_dns
+                    profile['rules'].insert(0, f'DOMAIN-SUFFIX,{host},AI线路')
+                dns['notebooklm.google.com'] = old_dns
+                dns_policy.use_google_daily(profile, client)
+                self.assertEqual(dns['notebooklm.google.com'], expected)
+                for host in GOOGLE_AI_DOMAINS:
+                    self.assertEqual(dns['+.' + host], expected)
+                    self.assertEqual(profile['rules'].count(f'DOMAIN-SUFFIX,{host},日常线路'), 1)
+                    self.assertNotIn(f'DOMAIN-SUFFIX,{host},AI线路', profile['rules'])
+                self.assertEqual({k: v for k, v in dns.items() if k.removeprefix('+.') not in GOOGLE_AI_DOMAINS}, unaffected)
 
     def test_no_platform_wide_or_substring_matching(self):
         for client, rules in self.profiles():
@@ -48,6 +74,6 @@ class AiRoutingTests(unittest.TestCase):
                 self.assertTrue(matches(host), (client, host))
                 self.assertTrue(matches('api.'+host), (client, host))
                 self.assertFalse(matches(host+'.unrelated.example'), (client, host))
-            for host in ('www.google.com','accounts.google.com','www.microsoft.com',
+            for host in (*GOOGLE_AI_DOMAINS, 'www.google.com','accounts.google.com','www.microsoft.com',
                          'login.live.com','www.bing.com','x.com','x.ai','status.x.ai','example.com'):
                 self.assertFalse(matches(host), (client, host))

@@ -1,6 +1,14 @@
 """Shared application routing; no broad platform or login-domain bypasses."""
 LAN_DIRECT_RULE = 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
-AI_DOMAINS = ('chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com', 'claude.ai', 'anthropic.com', 'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com', 'notebooklm.google.com', 'notebooklm.google', 'notebook.google', 'copilot.microsoft.com', 'copilot.com', 'copilot.cloud.microsoft', 'grok.com', 'grok.x.ai', 'accounts.x.ai', 'api.x.ai', 'console.x.ai')
+AI_DOMAINS = (
+    'chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com', 'claude.ai', 'anthropic.com',
+    'copilot.microsoft.com', 'copilot.com', 'copilot.cloud.microsoft',
+    'grok.com', 'grok.x.ai', 'accounts.x.ai', 'api.x.ai', 'console.x.ai',
+)
+GOOGLE_AI_DOMAINS = (
+    'gemini.google.com', 'aistudio.google.com', 'generativelanguage.googleapis.com',
+    'notebooklm.google.com', 'notebooklm.google', 'notebook.google',
+)
 AI_EXACT_DOMAINS = ('platform.claude.com', 'docs.claude.com')
 TELEGRAM_DOMAINS = ('telegram.org', 't.me', 'telegram.me', 'telegra.ph', 'telesco.pe', 'telegram.dog')
 
@@ -22,6 +30,21 @@ def overseas_rules(rules):
     index = next((i for i,r in enumerate(result) if r == 'RULE-SET,国内域名,DIRECT'
                   or r.startswith('DOMAIN-SET,') or r == 'GEOIP,CN,DIRECT'), len(result)-1)
     return result[:index] + additions + result[index:]
+
+
+def google_daily_rules(rules):
+    """Keep Google AI services in the same route group as Google sign-in."""
+    prefixes = tuple(f'{kind},{domain},' for domain in GOOGLE_AI_DOMAINS
+                     for kind in ('DOMAIN', 'DOMAIN-SUFFIX'))
+    kept = [rule for rule in rules if not rule.startswith(prefixes)]
+    google_route = 'DOMAIN-SUFFIX,google.com,日常线路'
+    if google_route in kept:
+        index = kept.index(google_route) + 1
+    else:
+        index = next((i for i, rule in enumerate(kept)
+                      if rule.startswith(('RULE-SET,国内域名,', 'GEOIP,CN,', 'MATCH,', 'FINAL,'))), len(kept))
+    routes = [f'DOMAIN-SUFFIX,{domain},日常线路' for domain in GOOGLE_AI_DOMAINS]
+    return kept[:index] + routes + kept[index:]
 
 
 def ai_rules(rules):

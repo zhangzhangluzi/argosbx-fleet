@@ -132,9 +132,9 @@ class VariantAndLkgTests(unittest.TestCase):
             lkg_stage = root / 'stage'
             lkg_pub = root / 'pub'
 
-            def fake_run(cmd, **_kwargs):
-                url = cmd[-1]
-                ua = cmd[cmd.index('-A') + 1] if '-A' in cmd else ''
+            def fake_run(cmd, **kwargs):
+                url = json.loads(kwargs['input'].decode().split('=', 1)[1])
+                ua = cmd[cmd.index('--user-agent') + 1]
                 footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05'
                 if 'format=stash' in url:
                     body = self.legacy_yaml if 'Stash/3.4.0' in ua else self.clash_yaml
@@ -165,7 +165,7 @@ class VariantAndLkgTests(unittest.TestCase):
                 prev_legacy = (lkg_stage / 'stash-legacy.yaml').read_bytes()
 
                 def fail_legacy(cmd, **kw):
-                    ua = cmd[cmd.index('-A') + 1] if '-A' in cmd else ''
+                    ua = cmd[cmd.index('--user-agent') + 1]
                     if 'Stash/3.4.0' in ua:
                         return subprocess.CompletedProcess(cmd, 0, b'bad\n502 0 0.01 0.02 0.03 0.04 0.05', b'')
                     return fake_run(cmd, **kw)
@@ -184,4 +184,37 @@ class VariantAndLkgTests(unittest.TestCase):
             basic = subscription_health.measure(self.cfg, 'public')
         self.assertEqual(row['stage'], 'static_fallback')
         self.assertEqual(basic['stage'], 'static_fallback')
+        self.assertTrue(row['servable'])
+        self.assertFalse(row['passed'])
         self.assertEqual(captured, {})
+
+    def test_seven_fallback_requires_valid_content_and_the_expected_scope(self):
+        fixtures = [
+            ('seven-lkg-cache', 'seven-lkg-cache', 200, 0, self.clash_yaml, 'static_fallback', True),
+            ('seven-lkg-cache', 'lkg-cache', 200, 0, self.clash_yaml, 'unexpected_fallback_scope', False),
+            ('lkg-cache', 'seven-lkg-cache', 200, 0, self.clash_yaml, 'unexpected_fallback_scope', False),
+            ('unknown-source', 'seven-lkg-cache', 200, 0, self.clash_yaml, 'unknown_response_source', False),
+            ('seven-lkg-cache', 'seven-lkg-cache', 403, 0, self.clash_yaml, 'http_status', False),
+            ('seven-lkg-cache', 'seven-lkg-cache', 200, 18, self.clash_yaml, 'body_transfer', False),
+            ('seven-lkg-cache', 'seven-lkg-cache', 200, 0, b'bad', 'body_validation', False),
+        ]
+        for marker, expected, status, curl_exit, body, stage, servable in fixtures:
+            with self.subTest(marker=marker, status=status, stage=stage):
+                footer = f'\n{status} 0 0.01 0.02 0.03 0.04 0.05 {marker}'.encode()
+                reply = subprocess.CompletedProcess([], curl_exit, body + footer, b'')
+                with patch.object(subscription_health.subprocess, 'run', return_value=reply) as run:
+                    result, fresh = subscription_health.probe_profile(
+                        'https://test.invalid/private-fixture?token=probe-fixture', 'caddy-origin', 'us',
+                        'batch', 'FlClash/0.9.1',
+                        lambda data: subscription_health.checked_variant(data, 'clash', {}), fallback_source=expected,
+                    )
+                self.assertEqual((result['stage'], result['servable'], result['passed'], fresh),
+                                 (stage, servable, False, None))
+                args = run.call_args.args[0]
+                self.assertEqual(args[:2], ['curl', '--disable'])
+                self.assertEqual(args[args.index('--noproxy') + 1], '*')
+                self.assertEqual(args[args.index('--proto') + 1], '=https')
+                self.assertIn('test.invalid:443:127.0.0.1', args)
+                self.assertNotIn('probe-fixture', ' '.join(args))
+                self.assertIn(b'probe-fixture', run.call_args.kwargs['input'])
+                self.assertNotIn('probe-fixture', json.dumps(result))

@@ -1,5 +1,6 @@
 """Compare the same unified profile across the public, Caddy and backend paths."""
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -9,12 +10,13 @@ import re
 import subprocess
 import time
 from urllib.parse import urlsplit
+import urllib.parse
 import uuid
 
 import yaml
 
 from servers import check_profile
-from storage import lock, save
+from storage import atomic, lock, save
 
 INTERVAL = 1800
 MAX_BODY = 512 * 1024
@@ -22,6 +24,7 @@ TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
 WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
              '%{time_appconnect} %{time_starttransfer} %{time_total} %header{x-subscription-fallback}')
 BACKEND_PATH = re.compile(r'/[A-Za-z0-9_-]+/(?:api/file/clash|download/collection/all)\Z')
+FALLBACK_SOURCES = frozenset({'lkg-cache', 'seven-lkg-cache'})
 
 
 def backend_url(url):
@@ -64,25 +67,33 @@ def check_body(body, minimum_by_prefix):
     return checked_profile(body, minimum_by_prefix)[1]
 
 
-def measure(config, path, batch=None, *, timeout=12):
+def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
+                  fallback_source='lkg-cache'):
+    """Return a sanitized observation and a body only for a fresh, valid response."""
     local = path == 'sub-store'
-    url = backend_url(config['substore_url']) if local else config['url']
-    args = ['curl', '--disable', '--silent', '--noproxy', '*', '--proto', '=http' if local else '=https',
-            '--connect-timeout', str(min(5, timeout)), '--max-time', str(timeout), '--max-filesize', str(MAX_BODY),
-            '--user-agent', 'FlClash/0.8.99', '--write-out', WRITE_OUT, '--config', '-']
-    if path == 'caddy-origin':
-        origin = urlsplit(url)
-        args += ['--resolve', f'{origin.hostname}:{origin.port or 443}:127.0.0.1']
     result = {'time_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
-              'observer': config['observer'], 'path': path, 'passed': False, 'stage': 'probe'}
+              'observer': observer, 'path': path, 'passed': False, 'servable': False, 'stage': 'probe'}
     if batch:
         result['batch'] = batch
     try:
+        parsed = urlsplit(url)
+        scheme = 'http' if local else 'https'
+        if (parsed.scheme != scheme or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.fragment or '\\' in url
+                or any(c.isspace() or ord(c) < 32 for c in url)
+                or (local and parsed.netloc != '127.0.0.1:3001')):
+            raise ValueError('invalid probe URL')
+        args = ['curl', '--disable', '--silent', '--noproxy', '*', '--proto', '=' + scheme,
+                '--max-redirs', '0', '--connect-timeout', str(min(5, timeout)), '--max-time', str(timeout),
+                '--max-filesize', str(MAX_BODY), '--user-agent', agent, '-H', 'Cache-Control: no-cache',
+                '-H', 'Accept-Encoding: identity', '--write-out', WRITE_OUT, '--config', '-']
+        if path == 'caddy-origin':
+            args += ['--resolve', f'{parsed.hostname}:{parsed.port or 443}:127.0.0.1']
         probe = subprocess.run(args, input=('url = '+json.dumps(url)+'\n').encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
-        status, verify, *times = summary.decode('ascii').split(maxsplit=len(TIMINGS) + 2)
-        fallback = len(times) > len(TIMINGS) and times.pop().strip().casefold() == 'lkg-cache'
+        status, verify, *times = summary.decode('ascii', errors='replace').split(maxsplit=len(TIMINGS) + 2)
+        source = times.pop().strip().casefold() if len(times) > len(TIMINGS) else ''
         timings = dict(zip(TIMINGS, map(float, times), strict=True))
         result.update(curl_exit=probe.returncode, http_status=int(status),
                       elapsed_ms={k: round(v*1000, 2) for k,v in timings.items()}, bytes=len(body))
@@ -100,23 +111,36 @@ def measure(config, path, batch=None, *, timeout=12):
             result['stage'] = 'http_status'
         elif probe.returncode or len(body) > MAX_BODY:
             result['stage'] = 'body_transfer'
-        elif fallback:
-            result['stage'] = 'static_fallback'
+        elif source and source not in FALLBACK_SOURCES:
+            result['stage'] = 'unknown_response_source'
+        elif source and source != fallback_source:
+            result.update(stage='unexpected_fallback_scope', fallback_source=source)
         else:
             result['stage'] = 'body_validation'
-            profile, count = checked_profile(body, config['minimum_by_prefix'])
-            normalized = json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()
-            result.update(stage='complete', passed=True, nodes=count,
-                          profile_sha256=hashlib.sha256(normalized).hexdigest())
+            if source:
+                result['fallback_source'] = source
+            digest, count = validate(body)
+            result.update(servable=True, nodes=count)
+            if source:
+                result['stage'] = 'static_fallback'
+            else:
+                result.update(stage='complete', passed=True, profile_sha256=digest)
+                return result, body
     except Exception as error:
         result['error_type'] = type(error).__name__
+    return result, None
+
+
+def measure(config, path, batch=None, *, timeout=12):
+    url = backend_url(config['substore_url']) if path == 'sub-store' else config['url']
+
+    def validate(body):
+        profile, count = checked_profile(body, config['minimum_by_prefix'])
+        normalized = json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()
+        return hashlib.sha256(normalized).hexdigest(), count
+
+    result, _ = probe_profile(url, path, config['observer'], batch, 'FlClash/0.8.99', validate, timeout=timeout)
     return result
-
-
-import base64
-import urllib.parse
-import yaml
-from storage import atomic
 
 VARIANT_DEFS = {
     'clash': ('format=clash', 'FlClash/0.9.1', 'clash.yaml'),
@@ -235,57 +259,13 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
     target = (variant_url(override_url, variant) if override_url else
               (substore_variant_url(config['substore_url'], variant)
                if path == 'sub-store' else variant_url(config['url'], variant)))
-    local = path in ('caddy-origin', 'sub-store')
-    result = {
-        'time_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-        'observer': config['observer'], 'path': path, 'variant': variant,
-        'passed': False, 'stage': 'curl', 'batch': batch,
-    }
-    cmd = ['curl', '-sS', '--max-redirs', '0', '--connect-timeout', str(min(5, timeout)),
-           '--max-time', str(timeout), '-A', ua, '-H', 'Cache-Control: no-cache',
-           '-H', 'Accept-Encoding: identity', '-w', WRITE_OUT]
-    if path == 'caddy-origin':
-        parts = urllib.parse.urlsplit(target)
-        host = parts.hostname
-        port = parts.port or 443
-        cmd.extend(['--resolve', f'{host}:{port}:127.0.0.1'])
-    cmd.append(target)
-    try:
-        probe = subprocess.run(cmd, capture_output=True, timeout=timeout + 2)
-        result['curl_exit'] = probe.returncode
-        raw = probe.stdout
-        if not raw or b'\n' not in raw:
-            result['stage'] = 'connect'
-            return result
-        body, footer = raw.rsplit(b'\n', 1)
-        fields = footer.decode('ascii', errors='replace').split(maxsplit=len(TIMINGS) + 2)
-        fallback = len(fields) > len(TIMINGS) + 2 and fields.pop().strip().casefold() == 'lkg-cache'
-        if len(fields) != 2 + len(TIMINGS):
-            result['stage'] = 'connect'
-            return result
-        status, verify = int(fields[0]), int(fields[1])
-        timings = {name: round(float(val) * 1000, 1) for name, val in zip(TIMINGS, fields[2:])}
-        result.update(http_status=status, elapsed_ms=timings, bytes=len(body))
-        if not timings['tcp']:
-            result['stage'] = 'connect'
-        elif not local and (not timings['tls'] or verify != 0):
-            result['stage'] = 'tls'
-        elif not timings['first_byte']:
-            result['stage'] = 'first_byte'
-        elif status != 200:
-            result['stage'] = 'http_status'
-        elif probe.returncode or len(body) > MAX_BODY:
-            result['stage'] = 'body_transfer'
-        elif fallback:
-            result['stage'] = 'static_fallback'
-        else:
-            result['stage'] = 'body_validation'
-            digest, count = checked_variant(body, variant, config['minimum_by_prefix'])
-            if capture is not None:
-                capture[lkg_name] = body
-            result.update(stage='complete', passed=True, nodes=count, profile_sha256=digest)
-    except Exception as error:
-        result['error_type'] = type(error).__name__
+    result, body = probe_profile(
+        target, path, config['observer'], batch, ua,
+        lambda data: checked_variant(data, variant, config['minimum_by_prefix']), timeout=timeout,
+    )
+    result['variant'] = variant
+    if capture is not None and body is not None:
+        capture[lkg_name] = body
     return result
 
 

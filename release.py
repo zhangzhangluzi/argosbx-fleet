@@ -16,7 +16,7 @@ FILES += ['standalone_alias_routes.py','standalone_install.py','standalone_route
           'standard_provider_install.py','standard_provider_routes.py','standard_provider_update.py','standard_rule_source.py']
 FILES += ['systemd/argosbx-ad-refresh.service', 'systemd/argosbx-ad-refresh.timer', 'systemd/argosbx-ad-alert@.service']
 FILES += ['bestcf-chain.js','bestcf-shadowrocket.js','bestcf-pages-sub.js','bestcf_profiles.py',
-          'bestcf_pages.py','bestcf_refresh.py','seven_lkg.py','systemd/argosbx-bestcf-refresh.service',
+          'bestcf_pages.py','bestcf_refresh.py','seven_consistency.py','seven_lkg.py','systemd/argosbx-bestcf-refresh.service',
           'systemd/argosbx-bestcf-refresh.timer']
 FILES += ['unified_external.py','unified-shadowrocket.js','unified-shadowrocket-profile.js']
 FILES += ['external_host.py','attached.py','attached_publish.py']

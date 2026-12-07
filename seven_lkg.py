@@ -14,6 +14,7 @@ POLICY = '/share/file/external-seven-shadowrocket-config'
 TOKEN = r'[A-Za-z0-9_-]{16,128}'
 SLOT_SECONDS = 1000
 MAX_AGE = 2 * 60 * 60
+FALLBACK_SOURCE = 'seven-lkg-cache'
 VARIANTS = {
     'clash': (COLLECTION, 'clash.yaml', 'ClashMeta', 'FlClash/0.9.1'),
     'stash-modern': (COLLECTION, 'stash-modern.yaml', 'Stash', 'Stash/3.6.0'),
@@ -51,6 +52,33 @@ def slots(now):
     # Caddy selects a 1000-second slot from the current Unix timestamp.
     # Publish only slots that end before the snapshot's hard expiry.
     return range(now // SLOT_SECONDS, (now + MAX_AGE) // SLOT_SECONDS)
+
+
+def snapshot_status(root, now=None):
+    """Report the active generation's remaining contiguous serving window."""
+    now = int(time.time()) if now is None else now
+    epochs = Path(root) / 'epochs'
+    slot = now // SLOT_SECONDS
+    active = epochs / str(slot)
+    if not active.is_symlink() or not active.is_dir():
+        return {'available': False}
+    target = os.readlink(active)
+    generation = epochs / target
+    if not re.fullmatch(r'\.\./gen-[A-Za-z0-9_-]+', target) or generation.is_symlink():
+        raise ValueError('invalid seven-region generation')
+    end = slot + 1
+    for next_slot in slots(now):
+        if next_slot < end:
+            continue
+        link = epochs / str(next_slot)
+        if not link.is_symlink() or os.readlink(link) != target:
+            break
+        end = next_slot + 1
+    files = {path.name for path in generation.glob('*/*/*') if path.is_file()}
+    expected = {spec[1] for spec in VARIANTS.values()}
+    return {'available': expected <= files, 'formats': len(expected & files),
+            'age_seconds': max(0, now - int(generation.stat().st_mtime)),
+            'remaining_seconds': end * SLOT_SECONDS - now}
 
 
 def mark_degraded(root, owner):

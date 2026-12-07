@@ -50,8 +50,13 @@ class SevenLkgTests(unittest.TestCase):
             root = Path(tmp) / 'cache'
             owner = (os.getuid(), os.getgid())
             lkg.publish(root, PAYLOADS, TOKENS, owner, NOW)
+            status = lkg.snapshot_status(root, NOW)
+            self.assertTrue(status['available'])
+            self.assertEqual(status['formats'], 6)
+            self.assertEqual(status['remaining_seconds'], lkg.slots(NOW).stop * lkg.SLOT_SECONDS - NOW)
             last = NOW + lkg.MAX_AGE + 1
             self.assertFalse((root / 'epochs' / str(last // lkg.SLOT_SECONDS)).exists())
+            self.assertEqual(lkg.snapshot_status(root, last), {'available': False})
             new_token = 'replacement-collection-fixture'
             lkg.publish(root, PAYLOADS, {**TOKENS, lkg.COLLECTION: new_token}, owner, NOW + 35)
             slot = root / 'epochs' / str(NOW // lkg.SLOT_SECONDS)

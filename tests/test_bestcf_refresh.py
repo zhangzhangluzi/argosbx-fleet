@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from urllib.parse import quote, urlencode
 from pathlib import Path
 from unittest.mock import patch
 import yaml
@@ -23,6 +24,35 @@ def seven_profile(japan=15):
                    for i in range(japan)]
     groups.append({'name': b.JAPAN, 'interval': 1800, 'proxies': [n['name'] for n in self_hosted]})
     return {'proxies': nodes + self_hosted, 'proxy-groups': groups}
+
+
+def matrix(size=15):
+    value = seven_profile(size)
+    for index, (_, prefix) in enumerate(b.REGION_PREFIXES):
+        name = prefix + 'sample'
+        value['proxies'][index] = {'name': name, 'server': 'node.invalid', 'port': 443,
+                                   'type': 'vless', 'network': 'ws', 'tls': True,
+                                   'ws-opts': {'path': '/example', 'headers': {'Host': 'front.invalid'}}}
+        value['proxy-groups'][index]['proxies'] = [name]
+    value.update(rules=['MATCH,DIRECT'], **{'rule-providers': {'国内域名': {'type': 'http'}}})
+    encoded = {'clash': yaml.safe_dump(value).encode()}
+    for variant, key in (('stash-modern', 'rule-set:国内域名'), ('stash-legacy', 'geosite:cn')):
+        encoded[variant] = yaml.safe_dump({**value, 'dns': {'nameserver-policy': {key: 'dns.invalid'}}}).encode()
+    for variant in ('shadowrocket', 'raw'):
+        lines = []
+        for node in value['proxies']:
+            name = node['name']
+            if variant == 'raw' and node.get('servername') == b.JAPAN_HOST:
+                name = 'different-label-' + name.rsplit('-', 1)[1]
+            ws = node['ws-opts']
+            query = urlencode({'host': ws['headers']['Host'], 'path': ws['path'], 'type': 'ws',
+                               'sni': node.get('servername', ''), 'security': 'tls'})
+            lines.append(f"vless://fixture@{node['server']}:{node['port']}?{query}#{quote(name)}")
+        encoded[variant] = '\n'.join(lines).encode()
+    groups = '\n'.join(g['name'] + ' = select, ' + ', '.join(g['proxies']) for g in value['proxy-groups'])
+    policy = f'[General]\n\n[Proxy Group]\n{groups}\n[Rule]\nDOMAIN-SET,x,DIRECT\nGEOIP,CN,DIRECT\nFINAL,日常线路\n'
+    encoded['shadowrocket-config'] = b.shadowrocket_play_policy(policy).encode()
+    return encoded
 
 
 class RefreshTests(unittest.TestCase):
@@ -128,6 +158,78 @@ class RefreshTests(unittest.TestCase):
                 capture.side_effect = None
                 b.refresh(state, history, cache=cache, owner=owner)
                 self.assertFalse((cache / 'degraded').exists())
+
+    def test_format_comparison_uses_endpoints_and_only_known_legacy_filters(self):
+        bodies = matrix(3)
+        _, nodes, groups = b.profile(bodies['clash'])
+        comparisons = b.compare_formats(nodes, groups, bodies)
+        self.assertEqual(comparisons['raw'][b.JAPAN]['aliases'], 3)
+        self.assertEqual(comparisons['shadowrocket-config'][b.JAPAN]['endpoints_checked'], 0)
+        self.assertEqual(comparisons['shadowrocket'][b.JAPAN]['endpoints_checked'], 3)
+        bodies['stash-modern'] = bodies['stash-modern'].replace(b'node.invalid', b'different.invalid')
+        bodies['raw'] = bodies['raw'].replace(b'private.invalid', b'different.invalid', 1)
+        comparisons = b.compare_formats(nodes, groups, bodies)
+        self.assertEqual(comparisons['stash-modern'][b.REGIONS[0]]['endpoint_changes'], 1)
+        self.assertEqual(comparisons['raw'][b.JAPAN]['missing'], 1)
+        self.assertEqual(comparisons['raw'][b.JAPAN]['extra'], 1)
+
+        _, nodes, groups = b.profile(bodies['clash'])
+        one, two, _ = groups[b.JAPAN]['proxies']
+        nodes[one]['network'] = 'xhttp'
+        nodes[two]['encryption'] = 'mlkem768x25519plus'
+        legacy, _, _ = b.profile(bodies['stash-legacy'])
+        legacy['proxies'] = [p for p in legacy['proxies'] if p['name'] not in (one, two)]
+        legacy['proxy-groups'][-1]['proxies'] = groups[b.JAPAN]['proxies'][2:]
+        bodies['stash-legacy'] = yaml.safe_dump(legacy).encode()
+        comparisons = b.compare_formats(nodes, groups, bodies)
+        self.assertEqual(comparisons['stash-legacy'][b.JAPAN]['missing'], 0)
+        self.assertEqual(comparisons['stash-legacy'][b.JAPAN]['expected'], 1)
+        self.assertEqual(comparisons['stash-modern'][b.JAPAN]['expected'], 3)
+
+    def test_fixed_reference_records_decline_while_existing_publication_continues(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:
+            root = Path(folder)
+            state, history, cache = root / 'state.json', root / 'last.json', root / 'cache'
+            state.write_text(json.dumps({'tokens': [
+                {'name': 'external-seven', 'type': 'col', 'token': 'collection-fixture-value'},
+                {'name': 'external-seven-shadowrocket-config', 'type': 'file', 'token': 'policy-fixture-value'},
+            ]}))
+            owner = (root.stat().st_uid, root.stat().st_gid)
+
+            def fetch(_token, *, target='ClashMeta', agent='', base=b.BASE):
+                variant = next(name for name, (path, _, mode, ua) in b.seven_lkg.VARIANTS.items()
+                               if mode == target and base == b.ORIGIN + path
+                               and (target != 'Stash' or agent == ua))
+                if variant == absent:
+                    raise TimeoutError
+                return bodies[variant]
+
+            absent = None
+            with patch.object(b, 'fetch', side_effect=fetch):
+                for size in (15, 11, 8, 5, 3):
+                    bodies = matrix(size)
+                    self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (size, size))
+                observed = json.loads(history.with_suffix('.p1.json').read_text())
+                self.assertTrue(observed['published'])
+                self.assertEqual(observed['reference']['counts']['clash'][b.JAPAN], 15)
+                trend = observed['latest_observed']['clash'][b.JAPAN]
+                self.assertEqual((trend['observed'], trend['loss_percent'], trend['declines']), (3, 80.0, 4))
+                self.assertFalse((cache / 'degraded').exists())
+                absent = 'stash-modern'
+                bodies = matrix(2)
+                with self.assertRaises(TimeoutError):
+                    b.refresh(state, history, cache=cache, owner=owner)
+                incomplete = json.loads(history.with_suffix('.p1.json').read_text())
+                self.assertFalse(incomplete['published'])
+                self.assertIsNone(incomplete['formats_consistent'])
+                self.assertEqual(incomplete['latest_observed']['clash'][b.JAPAN]['observed'], 2)
+                self.assertEqual(incomplete['latest_observed']['stash-modern'][b.JAPAN]['observed'], 3)
+                self.assertEqual(incomplete['reference'], observed['reference'])
+                bodies = matrix(1)
+                with self.assertRaisesRegex(b.RefreshError, 'material-node-drop'):
+                    b.refresh(state, history, cache=cache, owner=owner)
+                self.assertTrue((cache / 'degraded').exists())
+                self.assertNotIn('private.invalid', messages.getvalue())
 
 
 if __name__=='__main__': unittest.main()

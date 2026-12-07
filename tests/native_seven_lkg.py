@@ -11,14 +11,18 @@ import tempfile
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from country_routes import seven_lkg_error_handler, seven_lkg_routes
 import seven_lkg as lkg
+from subscription_health import checked_variant, probe_profile
 
 CADDY = os.environ.get('FLEET_CADDY', '/usr/local/bin/caddy')
 TOKENS = {lkg.COLLECTION: 'test-collection-secret', lkg.POLICY: 'test-policy-secret-24'}
 BODIES = {key: ('cached-' + key).encode() for key in lkg.VARIANTS}
+BODIES['clash'] = (b'proxies: [{name: fixture}]\nproxy-groups: [{name: group, proxies: [fixture]}]\n'
+                   b'rules: ["MATCH,DIRECT"]\nrule-providers: {fixture: {type: http}}\n')
 WRONG = 'wrong-authorization-24'
 MODE = 'ok'
 
@@ -33,9 +37,16 @@ class Origin(http.server.BaseHTTPRequestHandler):
             status, body = 401, b'origin-auth'
         elif values.get('only'):
             status, body = 200, b'filtered-origin'
+        elif MODE in ('unity-marker', 'truncated'):
+            status, body = 200, BODIES['clash']
         else:
             status, body = 200, b'dynamic-origin'
         self.send_response(status)
+        if MODE == 'unity-marker':
+            self.send_header('X-Subscription-Fallback', 'lkg-cache')
+        elif MODE == 'truncated':
+            self.send_header('X-Subscription-Fallback', 'seven-lkg-cache')
+            self.send_header('Content-Length', str(len(body) + 50))
         self.end_headers()
         self.wfile.write(body)
 
@@ -91,6 +102,9 @@ def main():
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
+                with socket.socket() as tls_socket:
+                    tls_socket.bind(('127.0.0.1', 0))
+                    tls_port = tls_socket.getsockname()[1]
             upstream = '127.0.0.1:' + str(origin.server_port)
             config = Path(folder) / 'Caddyfile'
             extra_routes = [
@@ -100,10 +114,18 @@ def main():
             ]
             # Expand one-line site directives so this also checks the normal Caddyfile adapter.
             extra_routes = [line.replace(' { ', ' {\n ').replace(' }', '\n}') for line in extra_routes]
-            config.write_text('\n'.join(['{', ' admin off', '}', f'http://127.0.0.1:{port} {{',
+            cert, key = Path(folder) / 'cert.pem', Path(folder) / 'key.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+                            '-out', str(cert), '-keyout', str(key)], check=True, capture_output=True, timeout=15)
+            routes = [
                 *seven_lkg_routes(root, upstream),
                 'handle_errors 5xx {', ' route {', *seven_lkg_error_handler(root),
-                '  handle {\n   respond "" {err.status_code}\n  }', ' }', '}', *extra_routes, '}\n']))
+                '  handle {\n   respond "" {err.status_code}\n  }', ' }', '}', *extra_routes,
+            ]
+            config.write_text('\n'.join(['{', ' admin off', ' auto_https disable_redirects', '}',
+                                         f'http://127.0.0.1:{port} {{', *routes, '}',
+                                         f'https://localhost:{tls_port} {{', f'tls {cert} {key}', *routes, '}\n']))
             collection = lkg.COLLECTION + '?token=' + TOKENS[lkg.COLLECTION]
             policy = lkg.POLICY + '?token=' + TOKENS[lkg.POLICY]
 
@@ -138,6 +160,33 @@ def main():
                 cached(collection + '&target=URI', 'curl', 'shadowrocket')
                 cached(collection, 'curl', 'raw')
                 cached(policy, 'Shadowrocket/2.2.72', 'shadowrocket-config')
+
+                def measure_path(path=collection, expected=lkg.FALLBACK_SOURCE):
+                    (Path(folder) / '.curlrc').write_text('invalid-option-for-native-probe\n')
+                    with patch.dict(os.environ, {'CURL_CA_BUNDLE': str(cert), 'CURL_HOME': folder,
+                                                 'https_proxy': 'http://127.0.0.1:9', 'NO_PROXY': ''}):
+                        row, fresh = probe_profile(
+                            f'https://localhost:{tls_port}' + path, 'caddy-origin', 'us',
+                            'isolated-seven', 'FlClash/0.9.1', lambda body: checked_variant(body, 'clash', {}),
+                            timeout=5, fallback_source=expected,
+                        )
+                    assert fresh is None and not row['passed'], row
+                    return row
+
+                seven = measure_path()
+                assert seven['stage'] == 'static_fallback' and seven['servable'], seven
+                MODE = 'unity-marker'
+                unified = measure_path(expected='lkg-cache')
+                assert unified['fallback_source'] == 'lkg-cache' and unified['servable'], unified
+                wrong_scope = measure_path()
+                assert wrong_scope['stage'] == 'unexpected_fallback_scope' and not wrong_scope['servable'], wrong_scope
+                MODE = 'truncated'
+                truncated = measure_path()
+                assert truncated['stage'] == 'body_transfer' and not truncated['servable'], truncated
+                MODE = 'ok'
+                rejected = measure_path(lkg.COLLECTION + '?token=' + WRONG)
+                assert rejected['stage'] == 'http_status' and rejected['http_status'] == 401, rejected
+                MODE = 'failure'
                 for path in (lkg.COLLECTION, lkg.COLLECTION + '?token=' + WRONG,
                              lkg.COLLECTION + '?token=' + TOKENS[lkg.POLICY],
                              lkg.POLICY + '?token=' + TOKENS[lkg.COLLECTION],
@@ -159,6 +208,8 @@ def main():
                 now = int(time.time()) // lkg.SLOT_SECONDS
                 (root / 'epochs' / str(now)).unlink()
                 assert request(port, collection)[0:2] == (503, None)
+                expired = measure_path()
+                assert expired['http_status'] == 503 and not expired['servable'], expired
                 lkg.publish(root, BODIES, TOKENS, owner)
                 origin.shutdown()
                 origin.server_close()

@@ -53,6 +53,7 @@ jobs:
           sudo python3 -B tests/native_udp6_redirect.py
           sudo python3 -B tests/native_install.py
           sudo python3 -B tests/native_share_compression.py
+          sudo python3 -B tests/native_seven_lkg.py
           sudo python3 -B tests/native_ad_setup.py
           sudo python3 -B tests/native_upstream_health.py
   release:

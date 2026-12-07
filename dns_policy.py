@@ -20,6 +20,7 @@ STASH_TELEGRAM_DNS = [f'https://{ip}/dns-query' for ip in STASH_TELEGRAM_IPS]
 # Only stable, self-owned origin addresses are pinned; CDN ingress remains dynamic.
 FEISHU = ['feishu.cn','feishucdn.com']
 DOUYIN_COMMENT_HOST = 'aweme.snssdk.com'
+SHADOWROCKET_PLAY_HOST = 'redirector.gvt1.com'
 # Exact login, console, and report hosts. SDK and tracking hosts have separate rules.
 BUSINESS_CONSOLES = [
     'ads.applovin.com', 'ads.tiktok.com',
@@ -218,6 +219,22 @@ def harden_config(original, client, hosts=None, tailscale=None):
     return update_profile_policy(config, client)
 
 
+def shadowrocket_play_policy(content):
+    start = content.index('[Rule]\n') + len('[Rule]\n')
+    end = content.find('\n[', start)
+    end = len(content) if end < 0 else end
+    prefix = 'DOMAIN,' + SHADOWROCKET_PLAY_HOST + ','
+    rules = [rule for rule in content[start:end].split('\n') if not rule.startswith(prefix)]
+    anchor = next((i for i, rule in enumerate(rules)
+                   if rule.startswith('DOMAIN-SET,') and rule.endswith(',DIRECT')), None)
+    if anchor is None:
+        anchor = next((i for i, rule in enumerate(rules) if rule == 'GEOIP,CN,DIRECT'), None)
+    if anchor is None:
+        raise ValueError('Shadowrocket 国内直连规则缺失')
+    rules.insert(anchor, prefix + '日常线路')
+    return content[:start] + '\n'.join(rules) + content[end:]
+
+
 def update_shadowrocket_policy(content):
     content, count = re.subn(r'^fallback-dns-server\s*=.*$',
                              'fallback-dns-server = ' + BACKUP_LOCAL_DOH, content, flags=re.M)
@@ -229,7 +246,7 @@ def update_shadowrocket_policy(content):
     rules = [DOMESTIC_DOH_ROUTE if rule == 'DOMAIN,doh.pub,日常线路' else rule
              for rule in content[start:end].split('\n')]
     rules = douyin_comment_rules(telegram_rules(ai_rules(rules)))
-    return content[:start] + '\n'.join(google_daily_rules(rules)) + content[end:]
+    return shadowrocket_play_policy(content[:start] + '\n'.join(google_daily_rules(rules)) + content[end:])
 
 
 def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, china_url=None):

@@ -1,6 +1,7 @@
 """Upgrade only the authenticated country handlers; keep public URLs and tokens."""
-import hashlib,json,re,signal,os,subprocess,tempfile
+import hashlib,json,re,signal,os,subprocess,tempfile,time
 from pathlib import Path
+import seven_lkg
 from storage import atomic,save
 
 COMPRESSION_JOURNAL=Path('/etc/argosbx-fleet/share-compression-journal.json')
@@ -231,6 +232,7 @@ LKG_PROXY_ERRORS = '''(fleet_lkg_upstream_errors) {
 '''
 LKG_START = '# BEGIN FLEET SUB LKG'
 LKG_END = '# END FLEET SUB LKG'
+SEVEN_LKG_MARKER = '# FLEET SEVEN LKG'
 LKG_LEGACY_STASH = (
     r'(?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|'
     r'\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|'
@@ -259,7 +261,137 @@ def lkg_admission(block):
     return block
 
 
-def lkg_routes(raw_path):
+def seven_lkg_routes(root, upstream='127.0.0.1:3001'):
+    agent = '{http.request.header.User-Agent}'
+    target = '{http.vars.fleet_seven_target}'
+    path = '{http.request.uri.path}'
+    query = '{http.request.uri.query}'
+    auth = 'token=' + seven_lkg.TOKEN
+    selector = r'(?:target|platform)=(?i:|clashmeta|meta|clash\.meta|mihomo|stash|shadowrocket|uri)'
+    collection_query = f'^(?:{auth}(?:&{selector})?|{selector}&{auth})$'
+    policy_query = f'^{auth}$'
+
+    def match(placeholder, pattern):
+        return f'{placeholder}.matches({json.dumps(pattern)})'
+
+    selected = (
+        f'({path} == "{seven_lkg.COLLECTION}" && {match(query, collection_query)}) || '
+        f'({path} == "{seven_lkg.POLICY}" && {match(query, policy_query)})'
+    )
+    auto = f'{target} == ""'
+    stash = match(agent, r'(?i)\bstash(?:mac)?(?:[\s/_-]|$)')
+    clash = match(agent, r'(?i)(flclash|mihomo|clash)')
+    rocket = match(agent, r'(?i)shadowrocket')
+    version = r'(?i)\bstash(?:[\s_-]?mac)?[/\s]+'
+    mac_hint = match(agent, r'(?i)(stash[ _-]?mac|macos|mac os x)')
+    mac_version = match(agent, version + r'(?:[4-9]|[1-9][0-9]+)\.[0-9]+')
+    mobile_hint = match(agent, r'(?i)(iphone|ipad|ios|tvos)')
+    mac = f'({mac_hint} || ({mac_version} && !{mobile_hint}))'
+    modern_mobile = match(agent, version + r'(?:3\.(?:[6-9]|[1-9][0-9]+)|(?:[4-9]|[1-9][0-9]+)\.[0-9]+)\b')
+    modern_mac = match(agent, version + r'(?:4\.(?:[3-9]|[1-9][0-9]+)|(?:[5-9]|[1-9][0-9]+)\.[0-9]+)\b')
+    stash_variant = f'(({auto} && {stash}) || {match(target, "(?i)^stash$")})'
+    clash_target = match(target, r'(?i)^(clashmeta|clash\.meta|meta|mihomo)$')
+    choices = (
+        ('clash', f'({auto} && {clash}) || {clash_target}', 'clash.yaml'),
+        ('stash_legacy', stash_variant, 'stash-legacy.yaml'),
+        ('stash_modern', f'{stash_variant} && (({mac} && {modern_mac}) || (!{mac} && {modern_mobile}))',
+         'stash-modern.yaml'),
+        ('rocket', f'({auto} && {rocket}) || {match(target, "(?i)^(shadowrocket|uri)$")}', 'shadowrocket.txt'),
+        ('policy', f'{path} == "{seven_lkg.POLICY}"', 'shadowrocket-config.conf'),
+    )
+    lines = [
+        SEVEN_LKG_MARKER,
+        'map {time.now.unix} {fleet_seven_slot} {',
+        ' ~^([0-9]+)[0-9][0-9][0-9]$ ${1}',
+        ' default invalid',
+        '}',
+        '@fleet_seven_full {',
+        ' method GET',
+        f' path {seven_lkg.COLLECTION} {seven_lkg.POLICY}',
+        f' expression `{selected}`',
+        '}',
+        'handle @fleet_seven_full {',
+        ' encode gzip',
+        ' header {',
+        '  Cache-Control "private, no-store"',
+        '  Vary "User-Agent"',
+        '  Referrer-Policy "no-referrer"',
+        '  X-Content-Type-Options "nosniff"',
+        '  Profile-Update-Interval 3',
+        ' }',
+        ' route {',
+        f'  @fleet_seven_policy path {seven_lkg.POLICY}',
+        '  @fleet_seven_platform expression `{query.platform} != ""`',
+        '  vars fleet_seven_scope collection',
+        '  vars @fleet_seven_policy fleet_seven_scope policy',
+        '  vars fleet_seven_target {query.target}',
+        '  vars @fleet_seven_platform fleet_seven_target {query.platform}',
+        '  vars fleet_seven_asset raw.txt',
+    ]
+    for name, condition, asset in choices:
+        lines.extend((f'  @fleet_seven_{name}_asset expression `{condition}`',
+                      f'  vars @fleet_seven_{name}_asset fleet_seven_asset {asset}'))
+    lines += [
+        f'  reverse_proxy {upstream} {{',
+        '   @fleet_seven_failure status 5xx',
+        '   handle_response @fleet_seven_failure {',
+        '    error 503',
+        '   }',
+        '   @fleet_seven_success status 200',
+        '   handle_response @fleet_seven_success {',
+        '    @fleet_seven_degraded file {',
+        f'     root {root}',
+        '     try_files /degraded',
+        '    }',
+        '    route {',
+        '     error @fleet_seven_degraded 503',
+        '     copy_response',
+        '    }',
+        '   }',
+        '  }',
+        ' }',
+        '}',
+    ]
+    return lines
+
+
+def seven_lkg_error_handler(root):
+    # Files in the current slot are also the per-route authorization list.
+    # All paths, query shapes and asset names are selected by the handler above.
+    auth = str(root) + '/epochs/{fleet_seven_slot}/{http.vars.fleet_seven_scope}/{query.token}'
+    asset = '{http.vars.fleet_seven_asset}'
+    return [
+        '  @fleet_seven_cached {',
+        '   method GET',
+        '   expression `{http.vars.fleet_seven_scope} in ["collection", "policy"]`',
+        '   file {',
+        f'    root {auth}',
+        f'    try_files /{asset}',
+        '   }',
+        '  }',
+        '  handle @fleet_seven_cached {',
+        f'   root * {auth}',
+        '   header {',
+        '    Cache-Control "private, no-store"',
+        '    Vary "User-Agent, Accept-Encoding"',
+        '    Referrer-Policy "no-referrer"',
+        '    X-Content-Type-Options "nosniff"',
+        '    Profile-Update-Interval 3',
+        '    X-Subscription-Fallback seven-lkg-cache',
+        '   }',
+        f'   @fleet_seven_yaml expression `{asset}.endsWith(".yaml")`',
+        f'   @fleet_seven_text expression `!{asset}.endsWith(".yaml")`',
+        '   header @fleet_seven_yaml Content-Type "text/yaml; charset=utf-8"',
+        '   header @fleet_seven_text Content-Type "text/plain; charset=utf-8"',
+        f'   rewrite * /{asset}',
+        '   file_server {',
+        '    status 200',
+        '   }',
+        '  }',
+    ]
+
+
+def lkg_routes(raw_path, seven_root=None):
     scope = '{http.vars.fleet_lkg_scope}'
     fmt = '{http.vars.fleet_lkg_format}'
     agent = '{http.request.header.User-Agent}'
@@ -296,7 +428,11 @@ def lkg_routes(raw_path):
             ' }',
             '}',
         ]
+    if seven_root is not None:
+        lines += seven_lkg_routes(seven_root)
     lines += ['handle_errors 5xx {', ' route {']
+    if seven_root is not None:
+        lines += seven_lkg_error_handler(seven_root)
     for name, condition, asset in choices:
         lines += [
             f'  @lkg_{name} expression ' + chr(96) + condition + chr(96),
@@ -346,13 +482,15 @@ def lkg_routes(raw_path):
     return '\n'.join(lines) + '\n'
 
 
-def lkg_render(text, *, raw_path=None):
+def lkg_render(text, *, raw_path=None, seven_root=None):
     if text.count(LKG_START) != text.count(LKG_END) or text.count(LKG_START) > 1:
         raise ValueError('静态兜底缓存标记异常')
     if LKG_START in text:
         left, right = text.index(LKG_START), text.index(LKG_END)
         if right < left:
             raise ValueError('静态兜底缓存标记异常')
+        if seven_root is None and SEVEN_LKG_MARKER in text[left:right]:
+            seven_root = seven_lkg.ROOT
         text = text[:left] + text[right + len(LKG_END) + 1:]
     start, end = '# BEGIN TI UNIFIED SUBSCRIPTION\n', '# END TI UNIFIED SUBSCRIPTION\n'
     if text.count(start) != 1 or text.count(end) != 1:
@@ -363,13 +501,13 @@ def lkg_render(text, *, raw_path=None):
     if not re.search(r'(?m)^\s*@ti_unified path_regexp ti_unified \S', old):
         raise ValueError('未找到统一订阅认证规则')
     rendered = text[:begin] + lkg_admission(old) + end
-    if raw_path:
-        # The exact download handler must precede the imported admin wildcard.
+    if raw_path or seven_root is not None:
+        # The authenticated cache routes must precede their imported proxies.
         includes = list(re.finditer(r'(?m)^[ \t]*import (?:\S*/)?argosbx\.caddy[ \t]*$', text[:begin]))
         if len(includes) != 1:
             raise ValueError('无法确认 Sub-Store 管理通配路由的导入位置')
         point = includes[0].start()
-        rendered = rendered[:point] + lkg_routes(raw_path) + rendered[point:]
+        rendered = rendered[:point] + lkg_routes(raw_path, seven_root) + rendered[point:]
     else:
         rendered += lkg_routes(raw_path)
     rendered += text[finish + len(end):]
@@ -390,12 +528,14 @@ def lkg_raw_path(path):
     return raw[0] if raw else None
 
 
-def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL):
+def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL, *, enable_seven=False):
     if journal.exists():
         raise ValueError('订阅缓存兜底路由有待恢复事务')
     LKG_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     before = path.read_text()
-    after = lkg_render(before, raw_path=lkg_raw_path(path))
+    if enable_seven and not (seven_lkg.ROOT / 'epochs' / str(int(time.time()) // seven_lkg.SLOT_SECONDS)).is_dir():
+        raise ValueError('七地区兜底缺少近期完整快照')
+    after = lkg_render(before, raw_path=lkg_raw_path(path), seven_root=seven_lkg.ROOT if enable_seven else None)
     if before == after:
         return {'changed': False}
     with tempfile.NamedTemporaryFile(mode='w', suffix='.caddy', dir=path.parent) as candidate:
@@ -535,7 +675,7 @@ if __name__=='__main__':
     import argparse
     import sys
     from storage import lock
-    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','geo-stage','geo-finish','geo-recover','lkg-stage','lkg-finish','lkg-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
+    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','geo-stage','geo-finish','geo-recover','lkg-stage','lkg-seven-stage','lkg-finish','lkg-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
     with lock('/etc/argosbx-fleet/agent.lock',timeout=30 if command=='raw-compression-recover' else 0):
         if command=='retired-stage':result=retired_stage(json.load(sys.stdin)['countries'])
         elif command.startswith('retired-'):result=retired_finish(command=='retired-recover')
@@ -547,7 +687,7 @@ if __name__=='__main__':
         elif command.startswith('ads-'):result=ad_finish(command=='ads-recover')
         elif command=='geo-stage':result=stage_geo()
         elif command.startswith('geo-'):result=geo_finish(command=='geo-recover')
-        elif command=='lkg-stage':result=stage_lkg()
+        elif command in ('lkg-stage', 'lkg-seven-stage'):result=stage_lkg(enable_seven=command=='lkg-seven-stage')
         elif command.startswith('lkg-'):result=lkg_finish(command=='lkg-recover')
         else:result=upgrade() if command=='upgrade' else finish(command=='recover')
         print(json.dumps(result))

@@ -1,66 +1,284 @@
 #!/usr/bin/env python3
-"""Warm and verify the existing private JP-CF subscription without logging secrets."""
+"""Verify the existing private seven-region subscription and report regressions."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import hmac
 import json
 from pathlib import Path
-from urllib.parse import urlencode
+import secrets
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import yaml
 
+from dns_policy import shadowrocket_play_policy
+import seven_lkg
+from storage import atomic, lock, save
+from subscription_health import checked_variant, decode_uri_lines
+
 STATE = Path('/var/lib/sub-store/sub-store.json')
-BASE = 'http://127.0.0.1:3001/share/col/external-seven'
+ORIGIN = 'http://127.0.0.1:3001'
+BASE = ORIGIN + seven_lkg.COLLECTION
+HISTORY = Path('/var/lib/argosbx-seven-health/last.json')
+CADDY_CONFIG = Path('/etc/caddy-sub/Caddyfile')
+MAX_BODY = 8 * 1024 * 1024
+JAPAN = '地区-日本自建'
+REGIONS = tuple('地区-' + label for label in ('香港', '台湾', '新加坡', '日本', '美国', '韩国', '日本自建'))
+REGION_PREFIXES = tuple(zip(REGIONS, ('HK-', 'TW-', 'SG-', 'JP-', 'US-', 'KR-')))
+JAPAN_HOST = 'alllllcccd.pages.dev'
+
+
+class RefreshError(ValueError):
+    def __init__(self, reason, **details):
+        super().__init__(reason)
+        self.details = {'reason': reason, **details}
 
 
 def token_for_collection(state):
-    tokens = state.get('tokens', [])
-    if isinstance(tokens, dict):
-        tokens = list(tokens.values())
-    matches = [v.get('token') for v in tokens if v.get('name') == 'external-seven' and v.get('type') == 'col' and v.get('token')]
-    if len(matches) != 1:
-        raise ValueError('seven-region share identity is ambiguous')
-    return matches[0]
+    return seven_lkg.share_token(state, 'external-seven', 'col')
 
 
-def check(body):
+def named(items, kind):
+    if not isinstance(items, list) or any(not isinstance(item, dict) or
+            not isinstance(item.get('name'), str) or not item['name'].strip() for item in items):
+        raise RefreshError('invalid-' + kind)
+    names = {item['name']: item for item in items}
+    if len(names) != len(items):
+        raise RefreshError('duplicate-' + kind, duplicates=len(items) - len(names))
+    return names
+
+
+def profile(body):
+    if not 0 < len(body) <= MAX_BODY:
+        raise RefreshError('invalid-profile-size')
     doc = yaml.safe_load(body)
-    proxies = doc.get('proxies', []) if isinstance(doc, dict) else []
-    entries = {p.get('name') for p in proxies if p.get('name', '').startswith('CF入口-')}
-    groups = doc.get('proxy-groups', []) if isinstance(doc, dict) else []
-    group = next((g for g in groups if g.get('name') == '地区-日本自建'), None)
-    members = set(group.get('proxies', [])) if group else set()
-    exits = [p for p in proxies if p.get('name') in members]
-    if not exits or not group or group.get('interval') != 1800 or {p['name'] for p in exits} != members:
-        raise ValueError('Japan CF group is incomplete')
+    if not isinstance(doc, dict):
+        raise RefreshError('invalid-profile')
+    return doc, named(doc.get('proxies'), 'node'), named(doc.get('proxy-groups'), 'group')
+
+
+def members_of(group, groups, nodes):
+    if group not in groups:
+        raise RefreshError('missing-region', region=group)
+    members = groups[group].get('proxies')
+    if not isinstance(members, list) or not members:
+        raise RefreshError('empty-region', region=group)
+    if any(not isinstance(name, str) or name not in nodes for name in members):
+        raise RefreshError('invalid-member', region=group)
+    if len(members) != len(set(members)):
+        raise RefreshError('duplicate-member', region=group)
+    return members
+
+
+def check_japan(nodes, groups):
+    entries = {name for name in nodes if name.startswith('CF入口-')}
+    exits = [nodes[name] for name in members_of(JAPAN, groups, nodes)]
+    if groups[JAPAN].get('interval') != 1800:
+        raise RefreshError('invalid-japan-interval', region=JAPAN)
     if entries:
         if any(not p.get('reality-opts') or p.get('dialer-proxy') not in entries for p in exits):
-            raise ValueError('Japan CF chain is incomplete')
+            raise RefreshError('invalid-japan-chain', region=JAPAN)
         return len(entries), len(exits)
-    host = 'alllllcccd.pages.dev'
     for node in exits:
-        ws = node.get('ws-opts', {})
+        ws = node.get('ws-opts') or {}
         if (node.get('type') != 'vless' or node.get('network') != 'ws' or node.get('tls') is not True or
-                node.get('servername') != host or node.get('skip-cert-verify') is True or
-                ws.get('path') != '/' or ws.get('headers', {}).get('Host') != host or
+                node.get('servername') != JAPAN_HOST or node.get('skip-cert-verify') is True or
+                ws.get('path') != '/' or ws.get('headers', {}).get('Host') != JAPAN_HOST or
                 {'reality-opts', 'dialer-proxy', 'underlying-proxy', 'flow'} & node.keys()):
-            raise ValueError('Japan CF node does not use the fixed T26 route')
+            raise RefreshError('invalid-japan-transport', region=JAPAN)
     return len(exits), len(exits)
 
 
-def refresh(state=STATE):
-    token = token_for_collection(json.loads(Path(state).read_text()))
-    query = urlencode({'token':token, 'target':'ClashMeta', 'only':'jpself'})
-    req = Request(BASE+'?'+query, headers={'User-Agent':'FlClash/0.8.99', 'Cache-Control':'no-cache'})
-    with urlopen(req, timeout=50) as response:
-        body = response.read(8*1024*1024+1)
-    if len(body) > 8*1024*1024:
-        raise ValueError('subscription exceeds expected size')
-    return check(body)
+def check(body):
+    _, nodes, groups = profile(body)
+    return check_japan(nodes, groups)
+
+
+def fetch(token, *, target='ClashMeta', agent='FlClash/0.8.99', base=BASE):
+    query = {'token': token}
+    if target:
+        query['target'] = target
+    req = Request(base + '?' + urlencode(query), headers={'User-Agent': agent})
+    with urlopen(req, timeout=15) as response:
+        return response.read(MAX_BODY + 1)
+
+
+def fingerprint(key, value):
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
+    return hmac.new(key, raw, hashlib.sha256).hexdigest()
+
+
+def observation(nodes, groups, key):
+    observed = {}
+    for group in REGIONS:
+        observed[group] = [
+            [fingerprint(key, name), fingerprint(key, {k: nodes[name].get(k) for k in (
+                'server', 'port', 'type', 'network', 'servername', 'ws-opts', 'dialer-proxy')})]
+            for name in members_of(group, groups, nodes)
+        ]
+    return observed
+
+
+def compare(previous, observed):
+    changes = {}
+    for group, current in observed.items():
+        old = previous.get(group)
+        if old is None or old == current:
+            continue
+        before, after = dict(old), dict(current)
+        shared = before.keys() & after.keys()
+        changes[group] = {
+            'before': len(old), 'after': len(current),
+            'added': len(after.keys() - before.keys()), 'removed': len(before.keys() - after.keys()),
+            'entrances_changed': sum(before[name] != after[name] for name in shared),
+            'order_changed': ([name for name, _ in old if name in shared] !=
+                              [name for name, _ in current if name in shared]),
+        }
+    return changes
+
+
+def log(event, **fields):
+    print(json.dumps({'event': event, **fields}, ensure_ascii=False), flush=True)
+
+
+def state_key(history):
+    path = history.with_suffix('.key')
+    if not path.exists():
+        atomic(path, secrets.token_bytes(32))
+    return path.read_bytes()
+
+
+def policy_counts(body):
+    checked_variant(body, 'shadowrocket-config', {})
+    text = body.decode('utf-8')
+    if shadowrocket_play_policy(text) != text:
+        raise RefreshError('shadowrocket-play-policy-missing')
+    section = text.split('[Proxy Group]\n', 1)[1].split('\n[', 1)[0]
+    groups = {}
+    for line in section.splitlines():
+        name, _, entries = line.partition(' = ')
+        if name not in REGIONS:
+            continue
+        if name in groups:
+            raise RefreshError('duplicate-group', region=name)
+        names = entries.split(', url=', 1)[0].split(', ')[1:]
+        if any(not member.strip() for member in names) or len(names) != len(set(names)):
+            raise RefreshError('invalid-policy-members', region=name)
+        groups[name] = len(names)
+    return groups
+
+
+def uri_counts(body):
+    lines, names = decode_uri_lines(body)
+    if not all(names) or len(names) != len(set(names)):
+        raise RefreshError('invalid-or-duplicate-uri-node')
+    counts = Counter()
+    for line, name in zip(lines, names):
+        url = urlsplit(line)
+        options = parse_qs(url.query) if url.scheme == 'vless' else {}
+        if JAPAN_HOST in options.get('sni', ()) or JAPAN_HOST in options.get('host', ()):
+            counts[JAPAN] += 1
+        else:
+            for group, prefix in REGION_PREFIXES:
+                if name.startswith(prefix):
+                    counts[group] += 1
+                    break
+    return counts
+
+
+def capture_variants(body, state, token, expected):
+    tokens = {
+        seven_lkg.COLLECTION: token,
+        seven_lkg.POLICY: seven_lkg.share_token(state, 'external-seven-shadowrocket-config', 'file'),
+    }
+    try:
+        checked_variant(body, 'clash', {})
+    except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise RefreshError('invalid-variant', variant='clash', error_type=type(error).__name__) from None
+
+    def capture(variant):
+        path, _, target, agent = seven_lkg.VARIANTS[variant]
+        data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path)
+        try:
+            if variant.startswith('stash-'):
+                checked_variant(data, variant, {})
+                doc, nodes, groups = profile(data)
+                check_japan(nodes, groups)
+                dns = doc['dns']['nameserver-policy']
+                required = 'geosite:cn' if variant == 'stash-legacy' else 'rule-set:国内域名'
+                if required not in dns:
+                    raise RefreshError('invalid-stash-version-policy')
+                counts = {region: len(members_of(region, groups, nodes)) for region in REGIONS}
+            elif variant == 'shadowrocket-config':
+                counts = policy_counts(data)
+            else:
+                counts = uri_counts(data)
+            for region, count in expected.items():
+                seen = counts.get(region, 0)
+                if not seen or 2 * seen <= count:
+                    raise RefreshError('incomplete-variant-region', region=region, before=count, after=seen)
+        except RefreshError as error:
+            error.details['variant'] = variant
+            raise
+        except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+            raise RefreshError('invalid-variant', variant=variant, error_type=type(error).__name__) from None
+        return variant, data
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bodies = dict(pool.map(capture, (name for name in seven_lkg.VARIANTS if name != 'clash')))
+    bodies['clash'] = body
+    return bodies, tokens
+
+
+def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None):
+    history = Path(history)
+    with lock(history.with_suffix('.lock'), timeout=2):
+        previous = json.loads(history.read_text()) if history.exists() else {}
+        if cache is not None and owner is None:
+            owner = (0, CADDY_CONFIG.stat().st_gid)
+        try:
+            database = json.loads(Path(state).read_text())
+            token = token_for_collection(database)
+            body = fetch(token)
+            _, nodes, groups = profile(body)
+            entrances, exits = check_japan(nodes, groups)
+            observed = observation(nodes, groups, state_key(history))
+            changes = compare(previous.get('groups', {}), observed)
+            if changes:
+                log('seven-region-members', changes=changes)
+            drops = {group: row for group, row in changes.items() if row['after'] < row['before']}
+            if drops:
+                log('seven-region-drop', level='warning', changes=drops)
+            if any(2 * row['after'] <= row['before'] for row in drops.values()):
+                raise RefreshError('material-node-drop', regions=list(drops))
+            counts = {k: len(v) for k, v in observed.items()}
+            if cache is not None:
+                bodies, tokens = capture_variants(body, database, token, counts)
+                seven_lkg.publish(cache, bodies, tokens, owner)
+            save(history, {'checked_at': int(time.time()), 'groups': observed})
+        except (RefreshError, yaml.YAMLError):
+            if cache is not None:
+                seven_lkg.mark_degraded(cache, owner)
+            raise
+        log('seven-region-healthy', nodes=len(nodes), regions=counts,
+            snapshot_variants=len(bodies) if cache is not None else 0)
+        return entrances, exits
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prime-lkg', action='store_true', help='prepare the six private fallback formats')
+    args = parser.parse_args()
     try:
-        entries, exits = refresh()
+        cache = seven_lkg.ROOT if args.prime_lkg or seven_lkg.ROOT.is_dir() else None
+        entries, exits = refresh(cache=cache)
         print('Japan CF source refresh verified:', entries, 'entrances,', exits, 'nodes')
+    except RefreshError as error:
+        log('seven-region-degraded', level='warning', **error.details)
+        raise SystemExit(1)
     except Exception as error:
-        print('Japan CF source refresh failed:', type(error).__name__)
+        log('seven-region-refresh-failed', level='warning', error_type=type(error).__name__)
         raise SystemExit(1)

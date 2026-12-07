@@ -117,6 +117,22 @@ class RuleOptimizationTests(unittest.TestCase):
         self.assertLess(text.index('DOMAIN-SUFFIX,telegram.dog,Telegram'), text.index('GEOIP,CN,DIRECT'))
         self.assertIn('ff02::c/128', text)
 
+    def test_shadowrocket_play_only_moves_the_exact_download_host(self):
+        host = 'redirector.gvt1.com'
+        rule = f'DOMAIN,{host},日常线路\n'
+        source = ('[General]\n' + '[Rule]\n' + 'DOMAIN-SET,https://sub.example/ads,REJECT\n'
+                  + 'DOMAIN-SET,https://sub.example/cn,DIRECT\nGEOIP,CN,DIRECT\nFINAL,日常线路\n'
+                  + '[Proxy Group]\n日常线路 = select, 地区-日本\n')
+        after = policy.shadowrocket_play_policy(source)
+        self.assertEqual(after.replace(rule, ''), source)
+        self.assertEqual(after, policy.shadowrocket_play_policy(after))
+        self.assertLess(after.index(',REJECT'), after.index(rule))
+        self.assertLess(after.index(rule), after.index('https://sub.example/cn'))
+        self.assertEqual(policy.shadowrocket_play_policy(source.replace('[Rule]\n',
+                         f'[Rule]\nDOMAIN,{host},DIRECT\n')), after)
+        for client in ('clash', 'stash'):
+            self.assertNotIn(rule.strip(), self.profile(client)['rules'])
+
     def test_douyin_comment_dns_and_direct_are_exact_and_ordered_after_ads(self):
         host = 'aweme.snssdk.com'
         direct = f'DOMAIN,{host},DIRECT'

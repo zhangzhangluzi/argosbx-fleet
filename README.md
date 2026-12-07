@@ -93,6 +93,15 @@ python3 fleetctl.py domain-commit --server jp
 
 设为 `1800` 可统一每 30 分钟自动测速。Stash 的上层选择组显式关闭独立测速，只由使用中的国家自动组执行定时检测，避免其默认 600 秒递归测速覆盖预期间隔；手动测速及国家组自动选择仍可使用。
 UU 远程、向日葵与 ToDesk 的服务域名及其 DNS 显式直连。Clash/FlClash 将这些域名从 Fake-IP 排除，并按进程名前缀匹配主程序、服务和辅助进程，覆盖纯 IP 的 TCP/UDP 中继与 P2P；需要运行在能识别本机进程的客户端上，不能据此保证其他设备经路由器转发的流量。明文 DNS 防护仍优先；Stash/Shadowrocket 仅使用各自兼容的域名规则，不下发 Mihomo 专用进程正则。
+
+## 七地区巡检与兜底
+
+现有 `argosbx-bestcf-refresh.timer` 检查全聚合的七组，记录节点增加、移除、同名入口变化和排序。节点重名、缺组、空组或相对上次健康记录掉量至少一半均会报错。巡检日志仅记录地区、计数和异常类型。
+
+协调机的 Shadowrocket 策略更新后，使用 `bestcf_refresh.py --prime-lkg` 先校验并采集六种输出。使用 `country_routes.py lkg-seven-stage` 校验并热加载原 Caddy，回读原分享地址后用 `lkg-finish` 完成验收，失败时用 `lkg-recover` 恢复。现有定时器会持续更新已启用的缓存。
+
+同一批次的 Clash、两版 Stash、Shadowrocket 节点和策略以及通用节点格式全部通过后才替换快照。授权和格式相符的原链接在上游 5xx、无法连接或已知渲染残缺时可返回最近的完整快照，最长使用两小时。单地区过滤、广告资源和其他参数继续由现有源站处理。正常配置恢复后继续动态生成。
+
 ## 验证
 ```sh
 python3 -B -m unittest discover -s tests -v

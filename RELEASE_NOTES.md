@@ -1,3 +1,11 @@
+# ArgoSBX Fleet v1.2.74
+
+七地区定时检查记录各地区节点增减、同名入口变化和排序。缺组、重名及明显掉量会记录异常并保留上次健康状态。优选入口正常轮换继续更新。
+
+原统一和七地区的 Shadowrocket 策略将 `redirector.gvt1.com` 放在国内域名表之前，使用日常线路。现有 Google 广告规则和其他客户端继续使用原策略。
+
+七地区可在原授权地址使用六种独立快照。快照在每个格式均通过后更新，最长保留两小时的使用窗口。上游失联、返回 5xx 或巡检发现残缺时才回退。恢复后继续返回动态配置。
+
 # ArgoSBX Fleet v1.2.73
 
 统一 Gemini、NotebookLM、Google AI Studio 和 Gemini API 的订阅分流。FlClash、Stash 将这些域名的 DNS 查询交给日常线路，Shadowrocket 同样使用日常出站。其他 AI 服务继续使用 AI 线路。

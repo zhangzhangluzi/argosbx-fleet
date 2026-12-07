@@ -1,0 +1,102 @@
+"""Private, expiring snapshots for the existing seven-region share routes."""
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import time
+
+from storage import atomic
+
+ROOT = Path('/srv/argosbx/sub-seven-lkg')
+COLLECTION = '/share/col/external-seven'
+POLICY = '/share/file/external-seven-shadowrocket-config'
+TOKEN = r'[A-Za-z0-9_-]{16,128}'
+SLOT_SECONDS = 1000
+MAX_AGE = 2 * 60 * 60
+VARIANTS = {
+    'clash': (COLLECTION, 'clash.yaml', 'ClashMeta', 'FlClash/0.9.1'),
+    'stash-modern': (COLLECTION, 'stash-modern.yaml', 'Stash', 'Stash/3.6.0'),
+    'stash-legacy': (COLLECTION, 'stash-legacy.yaml', 'Stash', 'Stash/3.4.0'),
+    'shadowrocket': (COLLECTION, 'shadowrocket.txt', 'URI', 'Shadowrocket/2.2.72'),
+    'shadowrocket-config': (POLICY, 'shadowrocket-config.conf', '', 'Shadowrocket/2.2.72'),
+    'raw': (COLLECTION, 'raw.txt', '', 'curl'),
+}
+
+
+def share_token(state, name, kind):
+    values = state.get('tokens', [])
+    if isinstance(values, dict):
+        values = values.values()
+    matches = [row['token'] for row in values if row.get('name') == name
+               and row.get('type') == kind and row.get('token')]
+    if len(matches) != 1:
+        raise ValueError('ambiguous share token')
+    return matches[0]
+
+
+def scope(path):
+    return 'policy' if path == POLICY else 'collection'
+
+
+def directory(p, owner):
+    p.mkdir(mode=0o750, exist_ok=True)
+    if p.is_symlink() or not p.is_dir():
+        raise ValueError('invalid seven-region cache directory')
+    os.chown(p, *owner)
+    p.chmod(0o750)
+
+
+def slots(now):
+    # Caddy selects a 1000-second slot from the current Unix timestamp.
+    # Publish only slots that end before the snapshot's hard expiry.
+    return range(now // SLOT_SECONDS, (now + MAX_AGE) // SLOT_SECONDS)
+
+
+def mark_degraded(root, owner):
+    directory(root, owner)
+    atomic(root / 'degraded', b'degraded\n', 0o640, owner=owner)
+
+
+def publish(root, bodies, tokens, owner, now=None):
+    root = Path(root)
+    now = int(time.time()) if now is None else now
+    if set(bodies) != VARIANTS.keys() or set(tokens) != {COLLECTION, POLICY} or any(
+            not isinstance(token, str) or not re.fullmatch(TOKEN, token) for token in tokens.values()):
+        raise ValueError('incomplete seven-region snapshot or invalid share token')
+    directory(root, owner)
+    epochs = root / 'epochs'
+    directory(epochs, owner)
+    generation = Path(tempfile.mkdtemp(prefix='gen-', dir=root))
+    directory(generation, owner)
+    try:
+        for variant, body in bodies.items():
+            path, filename, _, _ = VARIANTS[variant]
+            family = generation / scope(path)
+            directory(family, owner)
+            auth = family / tokens[path]
+            directory(auth, owner)
+            atomic(auth / filename, body, 0o640, owner=owner)
+    except BaseException:
+        shutil.rmtree(generation)
+        raise
+
+    for slot in slots(now):
+        temp = epochs / ('.' + generation.name)
+        try:
+            temp.symlink_to('../' + generation.name, target_is_directory=True)
+            os.replace(temp, epochs / str(slot))
+        finally:
+            temp.unlink(missing_ok=True)
+    (root / 'degraded').unlink(missing_ok=True)
+
+    for path in epochs.iterdir():
+        if path.is_symlink() and path.name.isdecimal() and int(path.name) < now // SLOT_SECONDS:
+            path.unlink()
+    pinned = {os.readlink(path).removeprefix('../') for path in epochs.iterdir() if path.is_symlink()}
+    generations = sorted((path for path in root.glob('gen-*') if path.is_dir() and not path.is_symlink()),
+                         key=lambda path: path.stat().st_mtime, reverse=True)
+    # Keep one previous generation for concurrent reads during replacement.
+    for path in generations[2:]:
+        if path.name not in pinned:
+            shutil.rmtree(path)

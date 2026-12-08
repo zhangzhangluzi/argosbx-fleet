@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import yaml
 
+import bestcf_source
 from dns_policy import shadowrocket_play_policy
 from seven_consistency import compare_members, uri_endpoint, vless_endpoint, yaml_endpoint
 import seven_lkg
@@ -30,7 +31,7 @@ MAX_BODY = 8 * 1024 * 1024
 JAPAN = '地区-日本自建'
 REGIONS = tuple('地区-' + label for label in ('香港', '台湾', '新加坡', '日本', '美国', '韩国', '日本自建'))
 REGION_PREFIXES = tuple(zip(REGIONS, ('HK-', 'TW-', 'SG-', 'JP-', 'US-', 'KR-')))
-JAPAN_HOST = 'alllllcccd.pages.dev'
+JAPAN_HOST = bestcf_source.JAPAN_HOST
 
 
 class RefreshError(ValueError):
@@ -365,10 +366,9 @@ def observe_paths(config_path, token, batch, source):
     log('seven-region-probe-batch', batch=batch, observations=[source, *observations])
 
 
-def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None):
+def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None, preferred_config=None):
     history = Path(history)
     batch = uuid4().hex
-    started = time.monotonic()
     token = None
     counts, comparisons = {}, {}
     published = False
@@ -379,6 +379,15 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
         try:
             database = json.loads(Path(state).read_text())
             token = token_for_collection(database)
+            if preferred_config is not None:
+                try:
+                    source = bestcf_source.refresh(preferred_config)
+                except Exception as error:
+                    log('seven-region-preferred-refresh-failed', batch=batch, level='warning',
+                        error_type=type(error).__name__)
+                    raise
+                log('seven-region-preferred-source', batch=batch, **source)
+            started = time.monotonic()
             body = fetch(token)
             _, nodes, groups = profile(body)
             entrances, exits = check_japan(nodes, groups)
@@ -437,7 +446,8 @@ if __name__ == '__main__':
     try:
         cache = seven_lkg.ROOT if args.prime_lkg or seven_lkg.ROOT.is_dir() else None
         probe_config = HEALTH_CONFIG if cache is not None and HEALTH_CONFIG.is_file() else None
-        entries, exits = refresh(cache=cache, probe_config=probe_config)
+        preferred_config = bestcf_source.CONFIG if bestcf_source.CONFIG.is_file() else None
+        entries, exits = refresh(cache=cache, probe_config=probe_config, preferred_config=preferred_config)
         print('Japan CF source refresh verified:', entries, 'entrances,', exits, 'nodes')
     except RefreshError as error:
         log('seven-region-degraded', level='warning', **error.details)

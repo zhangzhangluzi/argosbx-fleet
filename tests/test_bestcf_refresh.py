@@ -231,5 +231,34 @@ class RefreshTests(unittest.TestCase):
                 self.assertTrue((cache / 'degraded').exists())
                 self.assertNotIn('private.invalid', messages.getvalue())
 
+    def test_refresh_checks_the_shared_input_once_before_any_export(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(folder)
+            state, history, config = root / 'state.json', root / 'last.json', root / 'private-source.json'
+            state.write_text(json.dumps({'tokens': [
+                {'name': 'external-seven', 'type': 'col', 'token': 'fixture-token'},
+            ]}))
+            calls = []
+            body = matrix()['clash']
+
+            def update(path):
+                self.assertEqual(path, config)
+                calls.append('input')
+                return {'nodes': 15, 'checked_at': 100}
+
+            def export(_token):
+                calls.append('export')
+                return body
+
+            with patch.object(b.bestcf_source, 'refresh', side_effect=update), patch.object(b, 'fetch', side_effect=export):
+                self.assertEqual(b.refresh(state, history, preferred_config=config), (15, 15))
+            self.assertEqual(calls, ['input', 'export'])
+            previous = history.read_bytes()
+            with patch.object(b.bestcf_source, 'refresh', side_effect=TimeoutError), patch.object(b, 'fetch') as fetch:
+                with self.assertRaises(TimeoutError):
+                    b.refresh(state, history, preferred_config=config)
+            fetch.assert_not_called()
+            self.assertEqual(history.read_bytes(), previous)
+
 
 if __name__=='__main__': unittest.main()

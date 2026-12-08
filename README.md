@@ -100,6 +100,8 @@ UU 远程、向日葵与 ToDesk 的服务域名及其 DNS 显式直连。Clash/F
 
 固定参考由六格式完成并通过可比内容核对后建立，存于 `/var/lib/argosbx-seven-health/last.p1.json`。后续日志报告相对固定参考的累计变化，并区分端点核对和策略成员核对。动态来源缺少可核对的共同版本时，以实际可比字段为准。配置了统一健康检查的协调机把七地区公网、Caddy 和 Sub-Store 读回登记在同一批次。缓存正文通过校验时可单独报告可服务状态，只有动态正文进入新鲜结果。新观测沿用既有发布判定。
 
+协调机可先从既有自建日本优选接口建立 `/var/lib/argosbx-seven-preferred/japan.json`，然后把原源的脚本切到 `bestcf_source.render_operator()` 生成的读取器。启用后，`/etc/argosbx-fleet/seven-japan-source.json` 中的私有来源每轮由原定时任务取一次。校验后原子替换清单，同轮各格式读取同一份数据。来源失败时记录失败，保留清单和既有兜底截止时间。该目录仅供 root 写入，现有 Sub-Store 服务组读取。
+
 协调机的 Shadowrocket 策略更新后，使用 `bestcf_refresh.py --prime-lkg` 先校验并采集六种输出。使用 `country_routes.py lkg-seven-stage` 校验并热加载原 Caddy，回读原分享地址后用 `lkg-finish` 完成验收，失败时用 `lkg-recover` 恢复。现有定时器会持续更新已启用的缓存。
 
 同一批次的 Clash、两版 Stash、Shadowrocket 节点和策略以及通用节点格式全部通过后才替换快照。授权和格式相符的原链接在上游 5xx、无法连接或已知渲染残缺时可返回最近的完整快照，最长使用两小时。单地区过滤、广告资源和其他参数继续由现有源站处理。正常配置恢复后继续动态生成。

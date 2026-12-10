@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import ad_delivery
 import ad_rules
-from dns_policy import console_dns
+from dns_policy import (console_dns, shadowrocket_play_policy, use_lark_docs,
+                        use_shadowrocket_lark_docs)
 from unified_external import patch_shadowrocket
 
 
@@ -17,7 +18,8 @@ class AdRefreshTests(unittest.TestCase):
         settings = {'backend_url': 'https://subscriptions.example/fixture',
                     'external_ads_url': 'https://subscriptions.example/share/file/external-seven-shadowrocket-ads'}
         anchor = 'DOMAIN-SET,' + ad_delivery.ads_url(settings, prefix) + ',REJECT'
-        old = '[General]\n[Rule]\nDOMAIN,old.example,DIRECT\n' + anchor + '\nMATCH,日常线路\n'
+        old = use_shadowrocket_lark_docs(
+            '[General]\n[Rule]\nDOMAIN,old.example,DIRECT\n' + anchor + '\nGEOIP,CN,DIRECT\nMATCH,日常线路\n')
         decode = ' input.$content = ' + json.dumps(old, ensure_ascii=False)
         tail = "+'\\n'+lines.join('\\n');\n input.$content=input.$content.replace(/^example$/m,'');\n"
         unrelated = ' input.$content = ' + json.dumps(old.replace(anchor, 'DOMAIN,other.example,REJECT')) + ';\n'
@@ -26,6 +28,7 @@ class AdRefreshTests(unittest.TestCase):
         after = ad_delivery.candidate(original, settings, {'old.example': 'DIRECT'},
                                       {'new.example': '日常线路'}, {}, prefix, 'shadowrocket-config')
         expected = old.replace('DOMAIN,old.example,DIRECT', 'DOMAIN,new.example,日常线路')
+        self.assertEqual(shadowrocket_play_policy(expected), expected)
         self.assertEqual(after['process'][0]['args']['content'],
                          unrelated + ' input.$content = ' + json.dumps(expected, ensure_ascii=False) + tail)
         self.assertEqual(original['process'][0]['args']['content'], script)
@@ -64,6 +67,32 @@ class AdRefreshTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ad_delivery.replace_exceptions(['DOMAIN,old.example,REJECT', ad_rules.AD_RULE],
                                            old, new, ad_rules.AD_RULE)
+
+    def test_ad_refresh_preserves_lark_routes_and_dns_in_both_yaml_formats(self):
+        settings = {'backend_url': 'https://subscriptions.example/fixture'}
+        previous = {'old.example': 'DIRECT'}
+        desired = {'new.example': '日常线路'}
+        snapshot = {'mrs_sha256': 'a' * 64}
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                profile = use_lark_docs({
+                    'rules': ['DOMAIN,old.example,DIRECT', ad_rules.AD_RULE, 'RULE-SET,国内域名,DIRECT'],
+                    'dns': {'nameserver-policy': console_dns(client, previous)},
+                    'rule-providers': {'广告域名': {'url': 'https://example.test/old.mrs'}},
+                }, client)
+                original = {'process': [{'type': 'Script Operator', 'args': {
+                    'content': 'const config=' + json.dumps(profile, ensure_ascii=False) + ';',
+                }}]}
+                for prefix in ('', 'external-seven-'):
+                    refreshed = ad_delivery.candidate(original, settings, previous, desired, snapshot, prefix, client)
+                    script = refreshed['process'][0]['args']['content']
+                    result, _ = json.JSONDecoder().raw_decode(script.removeprefix('const config='))
+                    self.assertEqual(result['rules'], ['DOMAIN,new.example,日常线路', *profile['rules'][1:]])
+                    lark_dns = {host: resolvers for host, resolvers in profile['dns']['nameserver-policy'].items()
+                                if host not in previous}
+                    self.assertEqual(result['dns']['nameserver-policy'], {**lark_dns, **console_dns(client, desired)})
+                    self.assertEqual(result['rule-providers']['广告域名']['url'],
+                                     ad_rules.asset_url(ad_delivery.asset_config(settings), snapshot))
 
     def test_earlier_suffix_cannot_hide_exact_business_exception(self):
         rows = ['DOMAIN-SUFFIX,google.com,REJECT', 'DOMAIN,analytics.google.com,日常线路']

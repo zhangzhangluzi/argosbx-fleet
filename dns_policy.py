@@ -19,6 +19,10 @@ STASH_TELEGRAM_IPS = ('9.9.9.10', '149.112.112.10')
 STASH_TELEGRAM_DNS = [f'https://{ip}/dns-query' for ip in STASH_TELEGRAM_IPS]
 # Only stable, self-owned origin addresses are pinned; CDN ingress remains dynamic.
 FEISHU = ['feishu.cn','feishucdn.com']
+LARK_DOC_SUFFIXES = ('jp.larksuite.com', 'larksuitecdn.com')
+LARK_LOGIN_HOSTS = ('accounts-jp.larksuite.com', 'login.larksuite.com', 'accounts.larksuite.com')
+LARK_DOC_RULES = tuple(f'DOMAIN-SUFFIX,{host},DIRECT' for host in LARK_DOC_SUFFIXES) + tuple(
+    f'DOMAIN,{host},DIRECT' for host in LARK_LOGIN_HOSTS)
 DOUYIN_COMMENT_HOST = 'aweme.snssdk.com'
 SHADOWROCKET_PLAY_HOST = 'redirector.gvt1.com'
 # Exact login, console, and report hosts. SDK and tracking hosts have separate rules.
@@ -97,6 +101,26 @@ def douyin_comment_rules(rules):
     return rules[:index] + [prefix + 'DIRECT'] + rules[index:]
 
 
+def lark_doc_rules(rules):
+    """Keep Japan Docs, login, and first-party assets on the same direct route."""
+    managed = {rule.rsplit(',', 1)[0] for rule in LARK_DOC_RULES}
+    rules = [rule for rule in rules if rule.rsplit(',', 1)[0] not in managed]
+    index = next((i for i, rule in enumerate(rules)
+                  if rule.startswith(('RULE-SET,国内域名,', 'GEOIP,CN,', 'MATCH,', 'FINAL,'))
+                  or rule == f'DOMAIN,{SHADOWROCKET_PLAY_HOST},日常线路'
+                  or (rule.startswith('DOMAIN-SET,') and rule.endswith(',DIRECT'))), len(rules))
+    return rules[:index] + list(LARK_DOC_RULES) + rules[index:]
+
+
+def use_lark_docs(config, client):
+    config['rules'] = lark_doc_rules(config['rules'])
+    resolvers = [url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
+    policy = config['dns']['nameserver-policy']
+    for host in (*(f'+.{suffix}' for suffix in LARK_DOC_SUFFIXES), *LARK_LOGIN_HOSTS):
+        policy[host] = list(resolvers)
+    return config
+
+
 def guarded_rules(original, tailscale=None):
     guards = ['DST-PORT,53,REJECT', 'DST-PORT,853,日常线路']
     if tailscale:
@@ -157,7 +181,7 @@ def update_profile_policy(config, client):
             at = rules.index(DOMESTIC_DOH_ROUTE)
             rules[at:at] = STASH_TELEGRAM_DNS_RULES
     config['rules'] = protect_udp_fallback(douyin_comment_rules(rules))
-    return use_google_daily(config, client)
+    return use_lark_docs(use_google_daily(config, client), client)
 
 
 def harden_config(original, client, hosts=None, tailscale=None):
@@ -235,6 +259,15 @@ def shadowrocket_play_policy(content):
     return content[:start] + '\n'.join(rules) + content[end:]
 
 
+def use_shadowrocket_lark_docs(content):
+    content = shadowrocket_play_policy(content)
+    start = content.index('[Rule]\n') + len('[Rule]\n')
+    end = content.find('\n[', start)
+    end = len(content) if end < 0 else end
+    rules = lark_doc_rules(content[start:end].split('\n'))
+    return content[:start] + '\n'.join(rules) + content[end:]
+
+
 def update_shadowrocket_policy(content):
     content, count = re.subn(r'^fallback-dns-server\s*=.*$',
                              'fallback-dns-server = ' + BACKUP_LOCAL_DOH, content, flags=re.M)
@@ -246,7 +279,8 @@ def update_shadowrocket_policy(content):
     rules = [DOMESTIC_DOH_ROUTE if rule == 'DOMAIN,doh.pub,日常线路' else rule
              for rule in content[start:end].split('\n')]
     rules = douyin_comment_rules(telegram_rules(ai_rules(rules)))
-    return shadowrocket_play_policy(content[:start] + '\n'.join(google_daily_rules(rules)) + content[end:])
+    rules = google_daily_rules(rules)
+    return use_shadowrocket_lark_docs(content[:start] + '\n'.join(rules) + content[end:])
 
 
 def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, china_url=None):

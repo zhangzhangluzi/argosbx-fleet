@@ -95,6 +95,51 @@ class RuleOptimizationTests(unittest.TestCase):
                     self.assertEqual(dns['direct-nameserver'], expected)
                 self.assertEqual(dns['default-nameserver'], policy.BOOTSTRAP)
 
+    def test_lark_japan_docs_login_and_assets_have_local_dns_and_direct_routes(self):
+        expected_routes = [
+            'DOMAIN-SUFFIX,jp.larksuite.com,DIRECT',
+            'DOMAIN-SUFFIX,larksuitecdn.com,DIRECT',
+            'DOMAIN,accounts-jp.larksuite.com,DIRECT',
+            'DOMAIN,login.larksuite.com,DIRECT',
+            'DOMAIN,accounts.larksuite.com,DIRECT',
+        ]
+        expected_dns = ('+.jp.larksuite.com', '+.larksuitecdn.com', 'accounts-jp.larksuite.com',
+                        'login.larksuite.com', 'accounts.larksuite.com')
+        for client in ('clash', 'stash'):
+            with self.subTest(client=client):
+                profile = self.profile(client)
+                rules, dns = profile['rules'], profile['dns']['nameserver-policy']
+                ad_at = rules.index('RULE-SET,广告域名,去广告')
+                cn_at = rules.index('RULE-SET,国内域名,DIRECT')
+                self.assertEqual([r for r in rules if 'larksuite' in r], expected_routes)
+                for rule in expected_routes:
+                    self.assertLess(ad_at, rules.index(rule))
+                    self.assertLess(rules.index(rule), cn_at)
+                resolver = [url + ('#DIRECT' if client == 'clash' else '')
+                            for url in policy.DOMESTIC_RESOLVERS]
+                self.assertEqual({k: v for k, v in dns.items() if 'larksuite' in k},
+                                 dict.fromkeys(expected_dns, resolver))
+                self.assertEqual(dns['+.feishu.cn'], resolver)
+                self.assertEqual(profile, policy.use_lark_docs(profile, client))
+
+    def test_shadowrocket_lark_rules_preserve_ads_and_direct_resolvers(self):
+        source = (ROOT / 'templates/base-shadowrocket.conf').read_text()
+        ads = 'https://sub.example/ads'
+        china = 'https://sub.example/china'
+        text = policy.harden_shadowrocket(source, hosts={}, ads_url=ads, china_url=china)
+        rules = text.split('[Rule]\n', 1)[1].split('\n[', 1)[0].splitlines()
+        ad_at = rules.index(f'DOMAIN-SET,{ads},REJECT')
+        cn_at = rules.index(f'DOMAIN-SET,{china},DIRECT')
+        self.assertEqual([rule for rule in rules if 'larksuite' in rule], list(policy.LARK_DOC_RULES))
+        for rule in policy.LARK_DOC_RULES:
+            self.assertLess(ad_at, rules.index(rule))
+            self.assertLess(rules.index(rule), cn_at)
+        self.assertIn('dns-server = ' + policy.LOCAL_DOH + '\n', text)
+        self.assertIn('fallback-dns-server = ' + policy.BACKUP_LOCAL_DOH + '\n', text)
+        self.assertEqual(policy.lark_doc_rules(rules), rules)
+        self.assertEqual(policy.shadowrocket_play_policy(text), text)
+        self.assertEqual(text, policy.update_shadowrocket_policy(text))
+
     def test_shadowrocket_tailnet_and_ads_are_native_and_scoped(self):
         src=(ROOT/'templates/base-shadowrocket.conf').read_text()
         args={'hosts':{},'tailscale':{'magic_dns_suffix':'tail-example.ts.net'},'ads_url':'https://sub.example/ads'}

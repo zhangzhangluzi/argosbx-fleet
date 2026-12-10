@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.77
+
+Lark 日本工作区、登录和静态资源的直连规则写入 FlClash、Stash 和 Shadowrocket 完整配置生成。FlClash 和 Stash 为这些域名使用现有国内 DNS。回归测试验证广告规则刷新保留 Lark 分流及 Google Play 的规则顺序。
+
 # ArgoSBX Fleet v1.2.76
 
 七地区的自建日本可接入协调机的共用优选清单。现有定时任务先取一次并验证整份清单，再收集六种输出。客户端继续按原地址更新，优选来源失败时保留已验证清单并记录刷新失败。

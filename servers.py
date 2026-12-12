@@ -465,17 +465,51 @@ def check_profile(value):
             raise ValueError('DNS 规则集引用无效')
 
 
-def read_public(url,user_agent,timeout=45):
-    """Retry only idempotent public reads; keep HTTP errors visible."""
+def read_public(url, user_agent, timeout=45):
+    """Retry public reads only, logging sanitized failure and recovery stages."""
+    import http.client
+    import socket
+    import ssl
+
+    path = urlsplit(url).path
+    route = ('original-download' if path.endswith('/download/collection/all') else
+             'unified' if path.startswith('/s/') else 'public')
+    client = next((name for name in ('stash', 'flclash', 'shadowrocket')
+                   if user_agent.lower().startswith(name)), 'other')
+
+    def report(stage, *, status=None):
+        event = {'event': 'subscription-read-attempt', 'route': route, 'client': client,
+                 'attempt': attempt + 1, 'stage': stage,
+                 'elapsed_ms': round((time.monotonic() - started) * 1000)}
+        if status is not None:
+            event['http_status'] = status
+        print(json.dumps(event, separators=(',', ':')), file=sys.stderr, flush=True)
+
     for attempt in range(3):
-        request=urllib.request.Request(url,headers={'User-Agent':user_agent})
+        request = urllib.request.Request(url, headers={'User-Agent': user_agent})
+        started = time.monotonic()
+        stage = 'connect_or_headers'
         try:
-            with urllib.request.urlopen(request,timeout=timeout) as response:
-                return response.read().decode()
-        except urllib.error.HTTPError:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                stage = 'body_transfer'
+                body = response.read().decode()
+            if attempt:
+                report('recovered')
+            return body
+        except urllib.error.HTTPError as error:
+            report('http_status', status=error.code)
             raise
-        except (OSError,urllib.error.URLError):
-            if attempt==2:raise
+        except (OSError, http.client.IncompleteRead) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if isinstance(reason, socket.gaierror):
+                stage = 'dns'
+            elif isinstance(reason, ssl.SSLError) and stage != 'body_transfer':
+                stage = 'tls'
+            elif isinstance(reason, ConnectionRefusedError):
+                stage = 'connect'
+            report(stage)
+            if attempt == 2:
+                raise
             time.sleep(.5)
 
 

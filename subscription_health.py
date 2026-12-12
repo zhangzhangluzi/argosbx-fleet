@@ -4,7 +4,6 @@ import base64
 import datetime
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,10 +15,15 @@ import uuid
 import yaml
 
 from servers import check_profile
+from seven_consistency import host, yaml_endpoint
 from seven_lkg import FALLBACK_SOURCE as SEVEN_FALLBACK_SOURCE, PRIMARY_SOURCE as SEVEN_PRIMARY_SOURCE
-from storage import atomic, lock, save
+from storage import lock, save
 
 INTERVAL = 1800
+FAILURE_INTERVAL = 300
+# Leave room for parsing, fsync and ExecStartPost within TimeoutStartSec=90.
+BATCH_BUDGET = 75
+COUNTRY_LABELS = {'jp': '日本', 'us': '美国', 'tw': '台湾'}
 MAX_BODY = 512 * 1024
 TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
 WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
@@ -51,6 +55,33 @@ def read_config(path):
             or config['observer'] not in ('jp', 'us') or not isinstance(groups, dict) or not groups
             or any(not prefix or type(n) is not int or n < 1 for prefix, n in groups.items())):
         raise ValueError('无效的订阅健康检查配置')
+    if 'country_labels' in config:
+        labels = config['country_labels']
+        if (not isinstance(labels, dict) or not labels.keys() <= config.get('country_prefixes', {}).keys()
+                or not all(isinstance(x, str) and x.strip() for x in labels.values())):
+            raise ValueError('invalid country labels')
+    if 'country_prefixes' in config:
+        mapping = config['country_prefixes']
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError('invalid country mapping')
+        prefixes = []
+        for key, members in mapping.items():
+            if (not re.fullmatch('[a-z]{2}', key) or not isinstance(members, list)
+                    or not members or not all(isinstance(x, str) and x in groups for x in members)):
+                raise ValueError('missing country source minimum')
+            prefixes.extend(members)
+        if (set(prefixes) != set(groups) or len(prefixes) != len(set(prefixes))
+                or any(a != b and a.startswith(b) for a in prefixes for b in prefixes)):
+            raise ValueError('unassigned or ambiguous country prefix')
+    if 'original_stash_url' in config:
+        raw = config['original_stash_url']
+        u = urlsplit(raw)
+        if (u.scheme != 'https' or not u.hostname or u.username is not None
+                or u.port not in (None, 443, 8443) or u.fragment or '\\' in raw
+                or any(c.isspace() or ord(c) < 32 for c in raw)
+                or not re.fullmatch(r'/[A-Za-z0-9_-]{20,}/download/collection/all', u.path)
+                or u.query != 'target=Stash'):
+            raise ValueError('invalid original Stash probe URL')
     if 'substore_url' in config:
         if config['observer'] != 'us':
             raise ValueError('此观测机没有本地 Sub-Store')
@@ -148,6 +179,8 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
             else:
                 result.update(stage='complete', passed=True, profile_sha256=digest)
                 return result, body
+    except subprocess.TimeoutExpired:
+        result.update(stage='probe_deadline', error_type='TimeoutExpired')
     except Exception as error:
         result['error_type'] = type(error).__name__
     return result, None
@@ -235,7 +268,13 @@ def decode_uri_lines(body):
     return lines, names
 
 
-def checked_variant(body, variant, minimum_by_prefix):
+def legacy_stash_supported(node):
+    # Mirrors stashCompatibleProxies in stash-compat.js.
+    return (node.get('network') != 'xhttp'
+            and (node.get('type') != 'vless' or not node.get('encryption') or node['encryption'] == 'none'))
+
+
+def checked_variant(body, variant, minimum_by_prefix, *, country_prefixes=None):
     if variant in ('clash', 'stash', 'stash-modern'):
         profile, count = checked_profile(body, minimum_by_prefix)
         if not profile.get('rule-providers'):
@@ -243,17 +282,33 @@ def checked_variant(body, variant, minimum_by_prefix):
         digest = hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return digest, count
     if variant == 'stash-legacy':
-        legacy_min = {k: max(1, v - 1) for k, v in minimum_by_prefix.items()}
+        # Strict batches check the actual legacy projection against modern Stash below.
+        legacy_min = {} if country_prefixes else {k: max(1, v - 1) for k, v in minimum_by_prefix.items()}
         profile, count = checked_profile(body, legacy_min)
-        if any(p.get('network') == 'xhttp' or 'xhttp-opts' in p for p in profile['proxies']):
-            raise ValueError('legacy stash leaked xhttp proxy')
+        if any(not legacy_stash_supported(p) or 'xhttp-opts' in p for p in profile['proxies']):
+            raise ValueError('legacy stash leaked xhttp or encrypted VLESS proxy')
         digest = hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         return digest, count
-    if variant == 'shadowrocket':
+    match = COUNTRY_VARIANT.fullmatch(variant)
+    if variant == 'shadowrocket' or match:
         lines, names = decode_uri_lines(body)
-        for prefix, minimum in minimum_by_prefix.items():
-            if sum(1 for n in names if n.startswith(prefix)) < minimum:
-                raise ValueError('missing nodes for prefix ' + prefix)
+        if not all(names) or len(names) != len(set(names)):
+            raise ValueError('missing or duplicate URI node name')
+        minima = minimum_by_prefix
+        if match:
+            code = match.group(1)
+            # Older standalone probes do not have the inventory. Tokyo is the
+            # independent Japanese source in the original unified subscription.
+            if country_prefixes is None:
+                allowed = ('JP-', 'tokyo-') if code == 'jp' else (code.upper() + '-',)
+            else:
+                allowed = tuple(country_prefixes.get(code, ()))
+            if not all(name.startswith(allowed) for name in names):
+                raise ValueError('unregistered country node')
+            minima = {k: v for k, v in minima.items() if k in allowed}
+        for prefix, minimum in minima.items():
+            if sum(n.startswith(prefix) for n in names) < minimum:
+                raise ValueError('country or source count below minimum')
         return hashlib.sha256('\n'.join(lines).encode()).hexdigest(), len(lines)
     if variant == 'shadowrocket-config':
         if not 0 < len(body) <= MAX_BODY:
@@ -265,25 +320,20 @@ def checked_variant(body, variant, minimum_by_prefix):
             if marker not in text:
                 raise ValueError('missing shadowrocket-config marker: ' + marker)
         return hashlib.sha256(text.strip().encode()).hexdigest(), len(text.splitlines())
-    match = COUNTRY_VARIANT.fullmatch(variant)
-    if match:
-        lines, names = decode_uri_lines(body)
-        cc_prefix = match.group(1).upper() + '-'
-        if not any(n.upper().startswith(cc_prefix) for n in names):
-            raise ValueError('missing country nodes for ' + variant)
-        return hashlib.sha256('\n'.join(lines).encode()).hexdigest(), len(lines)
     raise ValueError('unsupported subscription variant')
 
 
 def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, capture=None, override_url=None):
     batch = batch or uuid.uuid4().hex
     _, ua, lkg_name = variant_spec(variant)
-    target = (variant_url(override_url, variant) if override_url else
+    target = (config['original_stash_url'] if path == 'original-download' else
+              variant_url(override_url, variant) if override_url else
               (substore_variant_url(config['substore_url'], variant)
                if path == 'sub-store' else variant_url(config['url'], variant)))
     result, body = probe_profile(
         target, path, config['observer'], batch, ua,
-        lambda data: checked_variant(data, variant, config['minimum_by_prefix']), timeout=timeout,
+        lambda data: checked_variant(data, variant, config['minimum_by_prefix'],
+                                     country_prefixes=config.get('country_prefixes')), timeout=timeout,
     )
     result['variant'] = variant
     if capture is not None and body is not None:
@@ -291,50 +341,118 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
     return result
 
 
-def stage_lkg(lkg_dir, captured):
-    root = Path(lkg_dir)
-    root.mkdir(mode=0o755, parents=True, exist_ok=True)
-    written = []
-    for name, body in captured.items():
-        if not LKG_ASSET.fullmatch(name):
-            raise ValueError('invalid LKG filename: ' + name)
-        atomic(root / name, body, 0o644)
-        written.append(name)
-    return written
+def _policy_groups(body):
+    section = body.decode().split('[Proxy Group]', 1)[1].split('\n[', 1)[0]
+    groups = {}
+    for line in section.splitlines():
+        key, sep, members = line.partition('=')
+        key = key.strip()
+        if not sep or not key.startswith('地区-'):
+            continue
+        if key in groups:
+            raise ValueError('duplicate policy group')
+        groups[key] = [v.strip() for v in members.split(',')[1:] if '=' not in v]
+    return groups
 
 
-def sync_lkg(src, dest):
-    src, dest = Path(src), Path(dest)
-    if not src.exists():
-        return {'synced': 0, 'files': []}
-    dest.mkdir(mode=0o755, parents=True, exist_ok=True)
-    synced = []
-    for entry in sorted(src.iterdir()):
-        if not entry.is_file() or entry.is_symlink() or not LKG_ASSET.fullmatch(entry.name):
-            continue
-        with entry.open('rb') as source:
-            body = source.read(MAX_BODY + 1)
-            source_times = os.fstat(source.fileno())
-        if not 0 < len(body) <= MAX_BODY:
-            continue
-        target = dest / entry.name
-        if not target.is_file() or target.read_bytes() != body:
-            atomic(target, body, 0o644)
-        if target.stat().st_mtime_ns != source_times.st_mtime_ns:
-            os.utime(target, ns=(source_times.st_atime_ns, source_times.st_mtime_ns))
-        synced.append(entry.name)
-    return {'synced': len(synced), 'files': synced}
+def validate_matrix(config, captured):
+    """Verify membership across clients and exact country URI projections, including credentials."""
+    mapping = config['country_prefixes']
+    labels = {cc: '地区-' + config.get('country_labels', {}).get(cc, COUNTRY_LABELS.get(cc, cc.upper()))
+              for cc in mapping}
+    if len(set(labels.values())) != len(labels):
+        raise ValueError('ambiguous country label')
+    lines, names = decode_uri_lines(captured['shadowrocket.txt'])
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError('duplicate or empty unified name')
+    expected = {}
+    for cc, prefixes in mapping.items():
+        members = {n: uri for n, uri in zip(names, lines) if n.startswith(tuple(prefixes))}
+        uris, country_names = decode_uri_lines(captured[f'shadowrocket-{cc}.txt'])
+        if not members or len(uris) != len(members) or dict(zip(country_names, uris)) != members:
+            raise ValueError('country URI projection mismatch')
+        expected[labels[cc]] = set(members)
+    if set.union(*expected.values()) != set(names):
+        raise ValueError('unassigned unified node')
+
+    def check_groups(groups, wanted):
+        expected_groups = {key: group & wanted for key, group in expected.items()}
+        if set(groups) != set(expected_groups):
+            raise ValueError('missing or unexpected regional group')
+        for key, members in expected_groups.items():
+            if not members or len(groups[key]) != len(members) or set(groups[key]) != members:
+                raise ValueError('regional members mismatch')
+
+    check_groups(_policy_groups(captured['shadowrocket-config.conf']), set(names))
+    wanted = set(names)
+    endpoints, compatible = {}, {}
+    for fmt in ('clash', 'stash-modern', 'stash-legacy'):
+        profile = yaml.safe_load(captured[fmt + '.yaml'])
+        nodes = {p['name']: p for p in profile['proxies']}
+        if set(nodes) != wanted or len(nodes) != len(profile['proxies']):
+            raise ValueError('client projection mismatch')
+        groups = {g['name']: g['proxies'] for g in profile['proxy-groups'] if g['name'].startswith('地区-')}
+        check_groups(groups, wanted)
+        if fmt == 'clash':
+            endpoints = {n: (host(node['server']), int(node['port'])) for n, node in nodes.items()}
+        elif fmt == 'stash-modern':
+            if any((host(node['server']), int(node['port'])) != endpoints[n] for n, node in nodes.items()):
+                raise ValueError('Stash address mismatch')
+            compatible = {n: yaml_endpoint(node) for n, node in nodes.items() if legacy_stash_supported(node)}
+            wanted = set(compatible)
+        elif any(yaml_endpoint(node) != compatible[n] for n, node in nodes.items()):
+            raise ValueError('legacy Stash endpoint mismatch')
+
+
+def emit(row):
+    print(json.dumps(row, separators=(',', ':')), flush=True)
+
+
+def _probe(config, path, batch, deadline, *, variant=None, capture=None, override_url=None):
+    first = None
+    for attempt in (1, 2):
+        remaining = int(deadline - time.monotonic())
+        if remaining < 2:
+            row = {'batch': batch, 'observer': config['observer'], 'path': path,
+                   'passed': False, 'stage': 'batch_deadline'}
+            if variant:
+                row['variant'] = variant
+        elif variant:
+            row = measure_variant(config, path, batch, timeout=min(12, remaining - 1), variant=variant,
+                                  capture=capture, override_url=override_url)
+        else:
+            row = measure(config, path, batch, timeout=min(12, remaining - 1))
+        row['attempt'] = attempt
+        if first is not None:
+            row.update(first_attempt=first, recovered=row['passed'])
+        # Never defer first-attempt evidence until the end of a slow batch.
+        emit(row)
+        if attempt == 2 or row['passed'] or row['stage'] not in (
+                'dns', 'dns_or_connect', 'connect', 'tls', 'first_byte', 'body_transfer', 'http_status', 'probe_deadline'):
+            return row
+        if row['stage'] == 'http_status' and row.get('http_status') not in (502, 503, 504, 522, 524):
+            return row
+        if deadline - time.monotonic() < 4:
+            return row
+        first = row.copy()
+        time.sleep(.5)
 
 
 def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_matrix=False, direct_url=None):
     try:
         config = read_config(config_path)
-        lkg_missing = bool(lkg_dir) and (not Path(lkg_dir).exists() or not any(Path(lkg_dir).iterdir()))
+        matrix = bool(probe_matrix or lkg_dir)
+        if matrix and ('country_prefixes' in config or (lkg_dir and countries)):
+            if sorted(countries) != sorted(config.get('country_prefixes', {})):
+                raise ValueError('missing or inconsistent country configuration')
+        lkg_missing = bool(lkg_dir) and not (Path(lkg_dir) / 'active').is_dir()
         with lock(state.with_suffix('.lock')):
             now = time.time()
-            if state.exists() and not force and not lkg_missing:
-                last = json.loads(state.read_text())['last_started']
-                if 0 <= now-last < INTERVAL:
+            if state.exists() and not force:
+                previous = json.loads(state.read_text())
+                failed = previous.get('passed') is False
+                interval = FAILURE_INTERVAL if failed else INTERVAL
+                if (failed or not lkg_missing) and 0 <= now - previous['last_started'] < interval:
                     return 0
             paths = ['public']
             if config['observer'] == 'us':
@@ -342,38 +460,61 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
             if 'substore_url' in config:
                 paths.append('sub-store')
             batch = uuid.uuid4().hex
+            deadline = time.monotonic() + BATCH_BUDGET
             # Keep the reads close together without tripling a cold-source cache miss.
-            results = [measure(config, path, batch) for path in paths]
+            results = [_probe(config, path, batch, deadline) for path in paths]
             successful = all(item['passed'] for item in results)
             consistent = len({r['profile_sha256'] for r in results}) == 1 if successful and len(results)>1 else None
             variants = []
             captured = {}
-            if probe_matrix or lkg_dir:
+            if matrix:
                 ordered = ['clash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config'] + [
                     f'shadowrocket-{c}' for c in countries
                 ]
                 for fmt in ordered:
-                    obs = measure_variant(config, 'public', batch, variant=fmt, capture=captured)
-                    variants.append(obs)
+                    variants.append(_probe(config, 'public', batch, deadline, variant=fmt, capture=captured))
+                    if fmt == 'stash-modern' and config.get('original_stash_url'):
+                        variants.append(_probe(config, 'original-download', batch, deadline, variant=fmt))
                     if direct_url:
-                        d_obs = measure_variant(config, 'direct-origin', batch, variant=fmt, override_url=direct_url)
-                        variants.append(d_obs)
-                if lkg_dir and captured:
-                    stage_lkg(lkg_dir, captured)
+                        variants.append(_probe(config, 'direct-origin', batch, deadline, variant=fmt,
+                                               override_url=direct_url))
             variants_ok = all(item['passed'] for item in variants)
-            summary = {'batch': batch, 'passed': successful and consistent is not False and variants_ok,
-                       'profile_consistent': consistent,
-                       'variants_passed': variants_ok if variants else None}
+            reason = None
+            if variants_ok and matrix:
+                # Each original entry must render the same profile as its public counterpart.
+                hashes = {row['variant']: row['profile_sha256'] for row in variants if row['path'] == 'public'}
+                if (successful and hashes['clash'] != results[0]['profile_sha256']) or any(
+                        row['profile_sha256'] != hashes[row['variant']] for row in variants):
+                    reason = 'profile_mismatch'
+                elif 'country_prefixes' in config:
+                    try:
+                        validate_matrix(config, captured)
+                    except (ValueError, TypeError, KeyError, IndexError, yaml.YAMLError):
+                        reason = 'country_or_client_projection'
+                variants_ok = reason is None
+            passed = successful and consistent is not False and variants_ok
+            if passed and time.monotonic() >= deadline:
+                passed, reason = False, 'batch_deadline'
+            if passed and lkg_dir:
+                import unified_lkg
+                try:
+                    unified_lkg.stage(Path(lkg_dir), captured, batch, int(now))
+                except (OSError, ValueError, RuntimeError):
+                    passed, reason = False, 'stage_failed'
+            summary = {'batch': batch, 'passed': passed, 'profile_consistent': consistent,
+                       'variants_passed': variants_ok if variants else None,
+                       'staged': bool(passed and lkg_dir), 'recovered': sum(
+                           row.get('recovered', False) for row in results + variants)}
+            if reason:
+                summary['reason'] = reason
             payload = {'last_started': now, **summary, 'observations': results}
             if variants:
                 payload['variants'] = variants
             save(state, payload)
-        for result in results + variants:
-            print(json.dumps(result, separators=(',', ':')))
-        print(json.dumps({'event': 'subscription-health-batch', **summary}))
+        emit({'event': 'subscription-health-batch', **summary})
         return 0 if summary['passed'] else 1
     except Exception as error:
-        print(json.dumps({'passed': False, 'stage': 'setup', 'error_type': type(error).__name__}))
+        emit({'passed': False, 'stage': 'setup', 'error_type': type(error).__name__})
         return 1
 
 
@@ -389,7 +530,8 @@ if __name__ == '__main__':
     parser.add_argument('--sync-lkg', nargs=2, type=Path, metavar=('SRC', 'DEST'))
     args = parser.parse_args()
     if args.sync_lkg:
-        print(json.dumps(sync_lkg(args.sync_lkg[0], args.sync_lkg[1]), separators=(',', ':')))
+        import unified_lkg
+        emit(unified_lkg.sync(*args.sync_lkg))
         raise SystemExit(0)
     if args.config is None or args.state is None:
         parser.error('config and state are required unless --sync-lkg is used')

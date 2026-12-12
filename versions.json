@@ -1,5 +1,5 @@
 {
-  "version": "v1.2.80",
+  "version": "v1.2.81",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"
@@ -8,7 +8,7 @@
     "xray": "26.11.9",
     "sing-box": "1.14.7",
     "cloudflared": "2026.12.0",
-    "sub-store": "2.44.34",
+    "sub-store": "2.44.39",
     "caddy": "2.11.9",
     "node": "24.24.0"
   },

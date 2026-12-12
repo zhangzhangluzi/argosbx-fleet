@@ -107,6 +107,36 @@ class RelayTests(unittest.TestCase):
              self.assertRaises(urllib.error.HTTPError):servers.read_public('https://example.invalid','test')
         self.assertEqual(op.call_count,1);error.close()
 
+    def test_public_read_stages_and_recovery_preserve_privacy(self):
+        import socket
+        import ssl
+        for reason, expected in [(socket.gaierror('private-secret'), 'dns'),
+                                 (ssl.SSLError('private-secret'), 'tls'),
+                                 (ConnectionRefusedError('private-secret'), 'connect'),
+                                 (TimeoutError('private-secret'), 'connect_or_headers')]:
+            with self.subTest(stage=expected), \
+                 patch.object(servers.urllib.request, 'urlopen',
+                              side_effect=[urllib.error.URLError(reason), io.BytesIO(b'ok')]), \
+                 patch.object(servers.time, 'sleep'), contextlib.redirect_stderr(io.StringIO()) as err:
+                url = 'https://example.invalid/private-secret/download/collection/all?target=Stash'
+                self.assertEqual(servers.read_public(url, 'Stash/3.6'), 'ok')
+                self.assertNotIn('private-secret', err.getvalue())
+                records = [json.loads(line) for line in err.getvalue().splitlines()]
+                self.assertEqual([(r['attempt'], r['stage']) for r in records],
+                                 [(1, expected), (2, 'recovered')])
+                self.assertEqual(records[0]['route'], 'original-download')
+                self.assertEqual(records[0]['client'], 'stash')
+
+    def test_public_read_body_timeout_is_not_a_tls_timeout(self):
+        class Broken(io.BytesIO):
+            def read(self):
+                raise TimeoutError('private-secret')
+        with patch.object(servers.urllib.request, 'urlopen', side_effect=[Broken(), io.BytesIO(b'ok')]), \
+             patch.object(servers.time, 'sleep'), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(servers.read_public('https://example.invalid/s/private-secret','Stash'), 'ok')
+        self.assertEqual(json.loads(err.getvalue().splitlines()[0])['stage'], 'body_transfer')
+        self.assertNotIn('private-secret', err.getvalue())
+
     def test_ad_asset_verification_retries_only_transient_reads(self):
         snapshot={'mrs_sha256':ad_rules.sha(b'fixture')}
         with patch.object(ad_rules.urllib.request,'urlopen',side_effect=[TimeoutError(),io.BytesIO(b'fixture')]) as get, \

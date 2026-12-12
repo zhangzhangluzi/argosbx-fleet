@@ -1,5 +1,5 @@
 # ArgoSBX Fleet
-初始化与维护 ArgoSBX + Cloudflare Tunnel + Sub-Store 安装。支持多机协议参数、订阅生成、发布恢复及增量域名迁移。代理内核继续由原生 systemd 服务运行，不依赖 Ti、3x-ui、Docker 或新增常驻管理进程。
+初始化与维护 ArgoSBX + Cloudflare Tunnel + Sub-Store 安装。支持多机协议参数、订阅生成、发布恢复及增量域名迁移。代理内核继续由原生 systemd 服务运行，不依赖 Ti、3x-ui、Docker 。启用七地区静态订阅时，另有仅监听 Unix 套接字的本地授权服务。
 ## 结构
 ```mermaid
 flowchart LR
@@ -20,10 +20,18 @@ flowchart LR
 从 GitHub Release 下载版本包和 SHA256SUMS，先校验再安装。[下载维护包](https://github.com/zhangzhangluzi/argosbx-fleet/releases/latest)
 ```sh
 sha256sum -c SHA256SUMS &&
-  tar -xzf argosbx-fleet-v1.2.55.tar.gz install.py &&
-  python3 install.py argosbx-fleet-v1.2.55.tar.gz --sha256 "$(cut -d ' ' -f1 SHA256SUMS)"
+  tar -xzf argosbx-fleet-v1.2.81.tar.gz install.py &&
+  python3 install.py argosbx-fleet-v1.2.81.tar.gz --sha256 "$(cut -d ' ' -f1 SHA256SUMS)"
 ```
 安装到 `/opt/argosbx-fleet/<版本>`，原子更新 `current` 符号链接。同一版本内容不可覆盖。升级使用相同命令；数据与凭据不在发布包内。
+## v1.2.81 升级现有订阅服务
+先备份私有配置并验证备份。维护包只切换代码，内核、服务文件和 Caddy 配置需分别核实。只在已有订阅服务的主机操作。
+
+1. 对照统一 URI、各国家 URI、三个 YAML 地区组和 Shadowrocket 策略。按来源将所有节点前缀写入原有私有 subscription-health.json 的 minimum_by_prefix，country_prefixes 中每个小写国家代码映射到该国前缀列表。两处前缀必须完全对应，同一国家可以有多个来源。根据需要用 country_labels 指定地区显示名。仅在协调机可选填 original_stash_url，使用现有私有 HTTPS 原下载入口，保留 target=Stash。配置限 root 读。生产按已有 jp,us,tw 三个国家运行，变更国家范围时须同步更新清单、unit、校验和恢复矩阵。
+2. 安装新维护包后核对 systemd 服务定义，更新已有 argosbx-bestcf-refresh.service 的超时并执行 systemctl daemon-reload。无需重启代理。先运行 argosbx-subscription-health.service，确认源、原始下载入口和各格式匹配。75 秒总预算，失败后 5 分钟可重试，成功后 30 分钟可复测，实际调度仍依赖已有导出定时器。
+3. 确认 /srv/argosbx/sub-lkg/active 已有完整一代，并检查 unified_lkg.status()。Caddy 用户应属于 caddy-sub。原配置备份后使用 country_routes.py lkg-stage 热加载。回读授权路径、检查原有七地区静态标记，在隔离环境测试故障和超龄拒绝，然后执行 lkg-finish。验收失败先 lkg-recover 再回退维护包和私有配置。统一兜底按 100 秒时槽生效，不超过 2 小时。生产以 active 为准，过渡期旧平铺文件不参与新版路由。
+4. 分开看首试、恢复和最终成功。七地区日志中的 renderer_complete、snapshot_published、current_delivery 表示源格式完成、已发布、当前请求命中与本次内容相符的快照。没有新一代时旧代只在原有效期内可用。设备侧和服务器侧的延迟应分开统计。
+5. 使用 fleetctl.py backup 和 verify-backup 保留受保护的协调机配置、健康快照、规则文件和服务覆盖配置。旧包缺少经认证的文件清单时只作结构检查。密钥另行保管。核对 coverage 后在私有临时目录恢复已验证包中的 remote/srv/argosbx 子树，执行 python3 recovery_drill.py 该目录。演练使用独立临时授权，检查撤销、损坏、缺库和过期。两条动态广告域名集需要另外核对。演练不提供实时授权同步或自动接管，恢复时必须从可信的最新授权库重新确认撤销状态和原始有效期，不能使用备份内旧授权直接对公网开放。
 ## 配置入口
 复制 `templates/servers.example.json` 到私有路径，设置权限 0600；通过 `ARGOSBX_SERVERS_FILE` 指定。`ARGOSBX_WORKSPACE` 用于解析相对 SSH 路径；`ARGOSBX_STATE` 为计划和恢复日志目录。设置 `coordinator` 为运行 Sub-Store 的服务器 ID，使用该机原生 `flock` 排除跨工作站同时发布。每次 Sub-Store 请求前后检查锁连接；检测到连接断开就停止写入并保留恢复日志。它不提供服务端数据库 fencing，已在途的请求仍须回读确认。
 

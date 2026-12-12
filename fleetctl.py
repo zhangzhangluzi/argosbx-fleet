@@ -2,6 +2,11 @@
 """Single inventory to native agents and the unchanged Sub-Store publication."""
 import argparse
 import copy
+import hashlib
+import hmac
+import io
+import re
+import tarfile
 import json
 import os
 from pathlib import Path
@@ -73,8 +78,160 @@ def resolve_passphrase_file(config, explicit=None):
     return path
 
 
+BACKUP_INTEGRITY = 'integrity-v2.json'
+UNIFIED_PREFIX = 'remote/srv/argosbx/sub-lkg/active/'
+SEVEN_PREFIX = 'remote/srv/argosbx/sub-seven-lkg/current/'
+PREFERRED = 'remote/var/lib/argosbx-seven-preferred/japan.json'
+
+
+def _collect_backup(root='/', now=None):
+    """Executed on the coordinator over SSH stdin. Never archive slot aliases or token paths."""
+    import io, json, re, tarfile, time
+    from pathlib import Path
+    import seven_lkg
+
+    now = int(time.time()) if now is None else now
+    root = Path(root)
+    assets = root / 'srv/argosbx'
+    systemd = root / 'etc/systemd/system'
+    db = root / 'var/lib/sub-store/sub-store.json'
+    preferred = root / 'var/lib/argosbx-seven-preferred/japan.json'
+    metadata = {'schema': 2, 'created_at': now}
+    files = {}
+
+    def capture(path, name=None):
+        if not path.is_file() or path.resolve() != path or path.stat().st_size > 32 * 1024 * 1024:
+            raise ValueError('unsafe backup input')
+        files['remote/' + (name or str(path.relative_to(root)))] = path.read_bytes()
+
+    capture(db)
+    database = json.loads(files['remote/var/lib/sub-store/sub-store.json'])
+    for p in [*(root / 'etc/caddy-sub').glob('*'), *(root / 'etc/argosbx-fleet').glob('*.json'),
+              *systemd.glob('argosbx-*.service'), *systemd.glob('argosbx-*.timer'),
+              *systemd.glob('argosbx-*.service.d/*.conf'), *(assets / 'ad-rules').glob('*.mrs'),
+              *(assets / 'geo-rules').glob('*.mrs'), *(assets / 'geo-rules').glob('*.list')]:
+        if p.is_file() and not p.is_symlink():
+            capture(p)
+    if preferred.exists():
+        capture(preferred)
+
+    unified = assets / 'sub-lkg'
+    if unified.is_dir():
+        folder = unified
+        active = unified / 'active'
+        if active.is_symlink():
+            target = str(active.readlink())
+            if not re.fullmatch(r'gen-[A-Za-z0-9_-]+', target):
+                raise ValueError('invalid unified generation')
+            folder = unified / target
+            capture(folder / 'manifest.json', 'srv/argosbx/sub-lkg/active/manifest.json')
+        metadata['unified_layout'] = 'generation' if folder != unified else 'legacy-flat'
+        for name in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml', 'shadowrocket.txt',
+                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt', 'shadowrocket-tw.txt'):
+            capture(folder / name, 'srv/argosbx/sub-lkg/active/' + name)
+
+    seven = assets / 'sub-seven-lkg'
+    slot = seven / 'epochs' / str(now // seven_lkg.SLOT_SECONDS)
+    if slot.is_symlink():
+        target = str(slot.readlink())
+        if not re.fullmatch(r'\.\./gen-[A-Za-z0-9_-]+', target):
+            raise ValueError('invalid seven-region generation')
+        folder = seven / Path(target).name
+        prefix = 'srv/argosbx/sub-seven-lkg/current/'
+        for path, asset, _, _ in seven_lkg.VARIANTS.values():
+            scope = seven_lkg.scope(path)
+            token = seven_lkg.share_token(database, path.rsplit('/', 1)[1], 'col' if scope == 'collection' else 'file')
+            if not re.fullmatch(seven_lkg.TOKEN, token):
+                raise ValueError('invalid share identity')
+            capture(folder / scope / token / asset, prefix + asset)
+        capture(folder / seven_lkg.HEADERS_FILENAME, prefix + seven_lkg.HEADERS_FILENAME)
+        metadata['seven_created_at'] = int(folder.stat().st_mtime)
+        if str(slot.readlink()) != target:
+            raise ValueError('seven-region generation changed during backup')
+    if db.read_bytes() != files['remote/var/lib/sub-store/sub-store.json']:
+        raise ValueError('coordinator database changed during backup')
+    files['remote/manifest.json'] = json.dumps(metadata).encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for name, body in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.mode, info.size = 0o600, len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def _read_backup(tar):
+    files = {}
+    size = 0
+    for entry in tar:
+        name = entry.name
+        size += entry.size
+        if (not entry.isfile() or entry.issparse() or entry.size < 0 or size > 128 * 1024 * 1024
+                or len(files) >= 2048 or name in files or str(Path(name)) != name
+                or '..' in Path(name).parts or '\\' in name
+                or (not name.startswith('remote/') and name not in ('local/servers.json', BACKUP_INTEGRITY))):
+            raise ValueError('备份目录包含异常条目')
+        files[name] = tar.extractfile(entry).read()
+    return files
+
+
+def _backup_integrity(files, key, salt):
+    hashes = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
+    raw = json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()
+    secret = hashlib.pbkdf2_hmac('sha256', key.read_bytes().splitlines()[0], b'fleet-v2:' + salt, 200000)
+    return {'schema': 2, 'salt': salt.hex(), 'sha256': hashes,
+            'hmac': hmac.digest(secret, raw, 'sha256').hex()}
+
+
+def _backup_coverage(files):
+    import seven_lkg
+    from subscription_health import checked_variant
+    inventory = json.loads(files['local/servers.json'])
+    db = json.loads(files['remote/var/lib/sub-store/sub-store.json'])
+    if (not isinstance(inventory, dict) or not inventory.get('coordinator')
+            or not isinstance(db, dict) or not isinstance(db.get('subs'), (dict, list))
+            or not files['remote/etc/caddy-sub/Caddyfile'].strip()):
+        raise ValueError('备份核心配置无效')
+    unified = {k[len(UNIFIED_PREFIX):]: v for k, v in files.items() if k.startswith(UNIFIED_PREFIX)}
+    seven = {k[len(SEVEN_PREFIX):]: v for k, v in files.items() if k.startswith(SEVEN_PREFIX)}
+    metadata = json.loads(files.get('remote/manifest.json', b'{}'))
+    if unified or metadata.get('unified_layout'):
+        manifest = unified.pop('manifest.json', None)
+        if manifest or metadata.get('unified_layout') == 'generation':
+            if not manifest or json.loads(manifest)['files'] != {
+                    k: hashlib.sha256(v).hexdigest() for k, v in unified.items()}:
+                raise ValueError('统一订阅备份代次校验失败')
+        for name in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml', 'shadowrocket.txt',
+                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt', 'shadowrocket-tw.txt'):
+            checked_variant(unified[name], Path(name).stem, {})
+    if seven or 'seven_created_at' in metadata:
+        seven_lkg.validate_snapshot_headers(json.loads(seven.pop(seven_lkg.HEADERS_FILENAME)))
+        for variant, (_, name, _, _) in seven_lkg.VARIANTS.items():
+            checked_variant(seven[name], 'shadowrocket' if variant == 'raw' else variant, {})
+    if PREFERRED in files:
+        preferred = json.loads(files[PREFERRED])
+        if preferred.get('schema') != 1 or not isinstance(preferred.get('rows'), list) or not preferred['rows']:
+            raise ValueError('日本优选清单校验失败')
+    rules = {}
+    for path, body in files.items():
+        if path.startswith(('remote/srv/argosbx/ad-rules/', 'remote/srv/argosbx/geo-rules/')):
+            name = Path(path).name
+            match = re.fullmatch(r'(?:ads|cn-domain|cn-ip|chinamax)-([0-9a-f]{64})\.(mrs|list)', name)
+            if (not match or not body or hashlib.sha256(body).hexdigest() != match[1]
+                    or match[2] == 'mrs' and not body.startswith(bytes.fromhex('28b52ffd'))):
+                raise ValueError('备份规则资产校验失败')
+            rules[name] = match[2]
+    for body in (*unified.values(), *seven.values()):
+        for ref in re.findall(rb'/rules/(?:geo|ad)/([a-z-]+-[0-9a-f]{64}\.(?:mrs|list))', body):
+            if ref.decode() not in rules:
+                raise ValueError('快照引用的规则资产未备份')
+    return {'unified': len(unified), 'seven': len(seven), 'rules': len(rules),
+            'dropins': sum('.service.d/' in k and k.endswith('.conf') for k in files),
+            'preferred': PREFERRED in files, 'unified_manifest': metadata.get('unified_layout') == 'generation'}
+
+
 def verify_backup(backup_file, passphrase_file):
-    import hashlib, tarfile, tempfile
+    import tempfile
     src = Path(backup_file).expanduser()
     key = resolve_passphrase_file({}, passphrase_file)
     if not src.is_file() or src.is_symlink():
@@ -86,35 +243,41 @@ def verify_backup(backup_file, passphrase_file):
             check=True, capture_output=True,
         )
         with tarfile.open(plain.name, mode='r:gz') as tar:
-            members = [m.name for m in tar.getmembers()]
-        required = ('local/servers.json', 'remote/var/lib/sub-store/sub-store.json', 'remote/etc/caddy-sub/Caddyfile')
-        missing = [r for r in required if r not in members]
-        if missing:
-            raise ValueError('备份缺少关键文件：' + ', '.join(missing))
-    digest = hashlib.sha256(src.read_bytes()).hexdigest()
-    return {'verified': True, 'file': str(src), 'sha256': digest, 'members': len(members)}
+            files = _read_backup(tar)
+    required = ('local/servers.json', 'remote/var/lib/sub-store/sub-store.json', 'remote/etc/caddy-sub/Caddyfile')
+    if not all(name in files for name in required):
+        raise ValueError('备份缺少关键文件')
+    report = {'file': str(src), 'sha256': hashlib.sha256(src.read_bytes()).hexdigest(), 'members': len(files)}
+    integrity = files.pop(BACKUP_INTEGRITY, None)
+    if integrity is None:
+        if json.loads(files.get('remote/manifest.json', b'{}')).get('schema') == 2:
+            raise ValueError('备份缺少完整性清单')
+        return {**report, 'verified': False, 'format': 'legacy', 'integrity_verified': False,
+                'status': 'required_paths_only'}
+    try:
+        received = json.loads(integrity)
+        salt = bytes.fromhex(received['salt'])
+        expected = _backup_integrity(files, key, salt)
+        if (len(salt) != 16 or received['schema'] != 2 or expected['sha256'] != received['sha256']
+                or not hmac.compare_digest(received['hmac'], expected['hmac'])):
+            raise ValueError
+        coverage = _backup_coverage(files)
+    except Exception:
+        raise ValueError('备份完整性或内容校验失败') from None
+    return {**report, 'verified': True, 'format': 'v2', 'integrity_verified': True, 'coverage': coverage}
 
 
 def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5):
-    import io, tarfile, tempfile, time
+    import inspect, tempfile, time
     from lease import reachable_ssh_args
     key = resolve_passphrase_file(config, passphrase_file)
     coord = config['coordinator']
     ssh = reachable_ssh_args(config, coord)
-    collect_script = (
-        "python3 -c 'import io, json, sys, tarfile, time; from pathlib import Path; "
-        "buf=io.BytesIO(); files=[Path(\"/var/lib/sub-store/sub-store.json\"),"
-        "*sorted(Path(\"/etc/caddy-sub\").glob(\"*\")),"
-        "*sorted(Path(\"/etc/argosbx-fleet\").glob(\"*.json\")),"
-        "*sorted(Path(\"/etc/systemd/system\").glob(\"argosbx-*.service\")),"
-        "*sorted(Path(\"/etc/systemd/system\").glob(\"argosbx-*.timer\"))]; "
-        "tar=tarfile.open(fileobj=buf,mode=\"w:gz\"); "
-        "[tar.add(str(p), arcname=\"remote/\"+str(p).lstrip(\"/\")) for p in files if p.is_file() and not p.is_symlink()]; "
-        "m=json.dumps({\"created_utc\":time.strftime(\"%Y-%m-%dT%H:%M:%SZ\",time.gmtime())}).encode(); "
-        "ti=tarfile.TarInfo(\"remote/manifest.json\"); ti.size=len(m); ti.mode=0o600; tar.addfile(ti, io.BytesIO(m)); "
-        "tar.close(); sys.stdout.buffer.write(buf.getvalue())'"
-    )
-    remote_gz = subprocess.check_output(ssh + [collect_script], timeout=45)
+    collect_script = ("import sys\nsys.path.insert(0, '/opt/argosbx-fleet/current')\n" +
+                      inspect.getsource(_collect_backup) +
+                      "\ntry: sys.stdout.buffer.write(_collect_backup())\n"
+                      "except Exception: raise SystemExit('Fleet backup collection failed')\n")
+    remote_gz = subprocess.check_output(ssh + ['python3 -B -'], input=collect_script.encode(), timeout=60)
     out_dir = STATE / 'backups'
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = Path(backup_file).expanduser() if backup_file else (out_dir / f"fleet-backup-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}.tar.gz.enc")
@@ -127,21 +290,29 @@ def create_backup(config, config_path, backup_file=None, passphrase_file=None, k
             os.chmod(tmp_path, 0o600)
             with tarfile.open(fileobj=io.BytesIO(remote_gz), mode='r:gz') as src_tar, \
                  tarfile.open(plain.name, mode='w:gz') as dst_tar:
-                for member in src_tar.getmembers():
-                    fobj = src_tar.extractfile(member)
-                    dst_tar.addfile(member, fobj)
-                dst_tar.add(str(inv_path), arcname='local/servers.json')
+                files = _read_backup(src_tar)
+                if not all(k.startswith('remote/') for k in files):
+                    raise ValueError('备份来源目录异常')
+                files['local/servers.json'] = inv_path.read_bytes()
+                files[BACKUP_INTEGRITY] = json.dumps(_backup_integrity(files, key, os.urandom(16))).encode()
+                for name, body in sorted(files.items()):
+                    info = tarfile.TarInfo(name)
+                    info.mode, info.size = 0o600, len(body)
+                    dst_tar.addfile(info, io.BytesIO(body))
             subprocess.run(
                 ['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-salt',
                  '-in', plain.name, '-out', str(tmp_path), '-pass', 'file:' + str(key)],
                 check=True, capture_output=True,
             )
+            verified = verify_backup(tmp_path, key)
+            if not verified['integrity_verified']:
+                raise ValueError('新备份缺少完整性证明')
             os.replace(tmp_path, target)
+            verified['file'] = str(target)
             os.chmod(target, 0o600)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-    verified = verify_backup(target, key)
     if not backup_file and keep > 0:
         existing = sorted((p for p in out_dir.glob('fleet-backup-*.tar.gz.enc') if p.is_file()),
                           key=lambda p: p.stat().st_mtime, reverse=True)
@@ -155,7 +326,9 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('command',choices=['inspect','protocol-plan','protocol-apply','protocol-recover','domain-plan','domain-stage','domain-commit','domain-recover','xhttp-stage','xhttp-commit','xhttp-recover','diagnose','certificate-audit','cf-audit','dependency-audit','backup','verify-backup']);p.add_argument('--config');p.add_argument('--server');p.add_argument('--allow-restart',action='store_true');p.add_argument('--observer');p.add_argument('--output');p.add_argument('--backup-file');p.add_argument('--passphrase-file');checks=p.add_mutually_exclusive_group();checks.add_argument('--verify-writes',action='store_true');checks.add_argument('--recover-writes',action='store_true');a=p.parse_args()
     if a.command=='verify-backup':
         if not a.backup_file:p.error('--backup-file is required for verify-backup')
-        print(json.dumps(verify_backup(a.backup_file,a.passphrase_file),ensure_ascii=False));return 0
+        result = verify_backup(a.backup_file, a.passphrase_file)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result['verified'] else 2
     config=read(a.config)
     if a.command=='backup':
         print(json.dumps(create_backup(config,a.config,a.backup_file,a.passphrase_file),ensure_ascii=False));return 0

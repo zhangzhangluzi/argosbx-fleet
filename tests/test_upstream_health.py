@@ -262,6 +262,72 @@ class UpstreamHealthTests(unittest.TestCase):
             self.assertEqual(result['sources'][0]['kind'], 'snapshot')
             self.assertEqual(result['sources'][0]['snapshot_at'], 1_700_000_000.0)
             self.assertEqual(result['sources'][0]['snapshot_age_seconds'], 60)
+            self.assertEqual(result['sources'][0]['snapshot_time_basis'], 'object_updated')
+            self.assertIsNone(result['sources'][0]['generated_at'])
+
+
+
+    def test_content_observations_do_not_invent_generation_or_hide_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / 'db.json'
+
+            def observe(now, content, **metadata):
+                database.write_text(json.dumps({
+                    'subs': [{'name': 'test', 'source': 'local', 'content': content, **metadata}],
+                    'collections': [{'name': 'all', 'subscriptions': ['test']}],
+                }))
+                result = health.run('us', database, root, now=now, force=True)
+                view = health.summary('us', root, now=now)
+                for output in (result, view):
+                    self.assertNotIn('content_sha256', json.dumps(output))
+                    self.assertNotIn('fixture-token', json.dumps(output))
+                self.assertEqual(result['sources'], view['sources'])
+                return result['sources'][0]
+
+            raw = 'vless://fixture-token@example.org:443#one'
+            first = observe(100, raw)
+            self.assertEqual(first['content_seen_since'], 100)
+            self.assertIsNone(first['last_change_observed'])
+            self.assertIsNone(first['generated_at'])
+            self.assertIsNone(first['generation_age_seconds'])
+            self.assertEqual(first['snapshot_time_basis'], 'unknown')
+            same = observe(200, raw)
+            self.assertEqual(same['last_success'], 200)
+            self.assertEqual(same['matching_sample_span_seconds'], 100)
+            self.assertEqual(same['content_seen_since'], 100)
+            self.assertIsNone(same['generated_at'])
+            changed = observe(300, raw + '-new', snapshot_at=40)
+            self.assertEqual(changed['last_change_observed'], 300)
+            self.assertEqual(changed['generation_age_seconds'], 260)
+            self.assertEqual(changed['content_seen_since'], 300)
+            failed = observe(400, 'bad-body', snapshot_at=399)
+            self.assertFalse(failed['passed'])
+            self.assertEqual(failed['last_success'], 300)
+            self.assertEqual(failed['verified_age_seconds'], 100)
+            self.assertEqual(failed['generated_at'], 40)
+            self.assertEqual(failed['matching_sample_span_seconds'], 0)
+            fixed = observe(500, raw + '-new', snapshot_at=40)
+            self.assertTrue(fixed['passed'])
+            self.assertEqual(fixed['last_change_observed'], 300)
+            self.assertEqual(fixed['generated_at'], 40)
+            self.assertEqual(fixed['generation_age_seconds'], 460)
+            future = observe(600, raw, snapshot_at=601)
+            self.assertEqual(future['snapshot_time_basis'], 'unknown')
+            self.assertIsNone(future['generated_at'])
+            self.assertIsNone(future['generation_age_seconds'])
+            self.assertNotIn('fixture-token', (root/'us.json').read_text())
+
+    def test_mtime_is_not_upstream_generation(self):
+        item = {'name': 'argo-us', 'kind': 'local-export', 'passed': True, 'nodes': 7,
+                'snapshot_time_basis': 'http_modified', 'snapshot_at': 1}
+        row = health.update_row({'kind': 'local-export', 'collections': ['all']}, item, {}, 6000000)
+        receive = health.with_ages(row, 6000120)
+        self.assertTrue(receive['passed'])
+        self.assertEqual(receive['snapshot_age_seconds'], 6000119)
+        self.assertEqual(receive['verified_age_seconds'], 120)
+        self.assertIsNone(receive['generated_at'])
+        self.assertIsNone(receive['generation_age_seconds'])
 
 
 if __name__ == '__main__':

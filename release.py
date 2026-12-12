@@ -24,7 +24,7 @@ FILES += ['external_host.py','attached.py','attached_publish.py']
 FILES += ['subscription_health.py','paired_subscription_health.py','systemd/argosbx-subscription-health.service',
           'systemd/argosbx-source-subscription-health.conf']
 FILES += ['upstream_health.py','upstream_health_setup.py','systemd/argosbx-upstream-health@.service']
-FILES += ['local_source.py']
+FILES += ['local_source.py', 'unified_lkg.py', 'recovery_drill.py']
 
 def package(destination):
     manifest=json.loads((ROOT/'versions.json').read_text());files=FILES+[str(p.relative_to(ROOT)) for p in sorted((ROOT/'templates').glob('*'))]

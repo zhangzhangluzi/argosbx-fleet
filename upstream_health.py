@@ -4,6 +4,7 @@ import base64
 import binascii
 import concurrent.futures
 from email.utils import parsedate_to_datetime
+import hashlib
 import json
 import math
 import re
@@ -32,7 +33,9 @@ SOURCE_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
 COLLECTION = re.compile(r'(?:all|external-seven|shadowrocket-[a-z]{2})\Z')
 URI_NODE = re.compile(r'(?:vless|vmess|ss|ssr|trojan|hysteria2?|hy2|tuic|anytls|wireguard|socks5?)://[^\s]+\Z', re.I)
 KINDS = ('remote', 'local-export', 'snapshot')
+TIME_BASES = ('generated', 'object_updated', 'http_modified')
 NUMERIC_FIELDS = ('last_attempt', 'last_success', 'last_fresh_success', 'snapshot_at',
+                  'content_seen_since', 'last_change_observed',
                   'consecutive_failures', 'http_status', 'nodes', 'elapsed_ms')
 ERRORS = ('ValueError', 'HTTPError', 'URLError', 'TimeoutError', 'ConnectionError',
           'OSError', 'ParserError', 'ScannerError', 'UnicodeDecodeError')
@@ -90,11 +93,14 @@ def source_rows(database, instance):
             if not isinstance(content, str):
                 raise ValueError('invalid local snapshot')
             snap_ts = item.get('snapshot_at')
+            basis = 'generated'
             if snap_ts is None and type(item.get('updatedAt')) in (int, float) and item['updatedAt'] > 1e12:
                 snap_ts = item['updatedAt'] / 1000.0
+                basis = 'object_updated'
             entry = {**row, 'kind': 'snapshot', 'content': content}
             if type(snap_ts) in (int, float) and math.isfinite(snap_ts) and snap_ts > 0:
                 entry['snapshot_at'] = snap_ts
+                entry['snapshot_time_basis'] = basis
             selected.append(entry)
             continue
         if item.get('source') != 'remote':
@@ -152,9 +158,11 @@ def check_source(source, opener=None):
     try:
         kind = source.get('kind', 'remote')
         if kind == 'snapshot':
+            body = source['content'].encode()
+            result.update(nodes=check_body(body), passed=True, content_sha256=hashlib.sha256(body).hexdigest())
             if type(source.get('snapshot_at')) in (int, float) and math.isfinite(source['snapshot_at']) and source['snapshot_at'] > 0:
                 result['snapshot_at'] = source['snapshot_at']
-            result.update(nodes=check_body(source['content'].encode()), passed=True)
+                result['snapshot_time_basis'] = source.get('snapshot_time_basis', 'generated')
             return result
         raw = source['url']
         url, _ = urllib.parse.urldefrag(raw)
@@ -172,12 +180,14 @@ def check_source(source, opener=None):
             if response.status != 200:
                 raise ValueError('unexpected source status')
             body = response.read(MAX_BODY + 1)
-            if local and response.headers.get('Last-Modified'):
+            result['nodes'] = check_body(body)
+            if response.headers.get('Last-Modified'):
                 try:
                     result['snapshot_at'] = parsedate_to_datetime(response.headers['Last-Modified']).timestamp()
-                except (ValueError, OverflowError, TypeError):
+                    result['snapshot_time_basis'] = 'http_modified'
+                except (ValueError, OverflowError, TypeError, OSError):
                     pass
-        result['nodes'] = check_body(body)
+        result['content_sha256'] = hashlib.sha256(body).hexdigest()
         result['passed'] = True
     except urllib.error.HTTPError as error:
         try:
@@ -202,7 +212,7 @@ def read_state(path):
     return value
 
 
-def safe_row(row):
+def safe_row(row, *, private=False):
     if not isinstance(row, dict) or not SOURCE_NAME.fullmatch(str(row.get('name', ''))):
         raise ValueError('invalid source status')
     safe = {'name': row['name'], 'passed': row.get('passed') is True}
@@ -212,6 +222,12 @@ def safe_row(row):
             safe[key] = item
     if row.get('kind') in KINDS:
         safe['kind'] = row['kind']
+    if row.get('snapshot_time_basis') in TIME_BASES:
+        safe['snapshot_time_basis'] = row['snapshot_time_basis']
+    # Digests are confined to the existing 0600 state file, never logged.
+    digest = row.get('content_sha256')
+    if private and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest):
+        safe['content_sha256'] = digest
     if row.get('error_type') in ERRORS:
         safe['error_type'] = row['error_type']
     scopes = row.get('collections', [])
@@ -224,7 +240,7 @@ def previous_rows(value):
     result = {}
     for row in value.get('sources', []):
         try:
-            safe = safe_row(row)
+            safe = safe_row(row, private=True)
             result[safe['name']] = safe
         except ValueError:
             continue
@@ -238,7 +254,7 @@ def due(source, before, now, force):
 
 
 def update_row(source, item, before, now):
-    clean = safe_row(item)
+    clean = safe_row(item, private=True)
     passed = clean['passed']
     before = before if before.get('kind', source['kind']) == source['kind'] else {}
     row = {**clean, 'kind': source['kind'], 'collections': source['collections'], 'last_attempt': now,
@@ -246,21 +262,46 @@ def update_row(source, item, before, now):
            'consecutive_failures': 0 if passed else int(before.get('consecutive_failures', 0)) + 1}
     if source['kind'] != 'snapshot':
         row['last_fresh_success'] = now if passed else before.get('last_fresh_success')
-    if not passed and 'nodes' in before:
-        row['nodes'] = before['nodes']
-    if source['kind'] in ('local-export', 'snapshot') and not passed and 'snapshot_at' in before:
-        row['snapshot_at'] = before['snapshot_at']
+    if not passed:
+        for key in ('nodes', 'snapshot_at', 'snapshot_time_basis', 'content_sha256',
+                    'content_seen_since', 'last_change_observed'):
+            if key in before:
+                row[key] = before[key]
+            else:
+                row.pop(key, None)
+    elif 'content_sha256' in clean:
+        # First sighting establishes a baseline; it cannot date generation.
+        old_digest = before.get('content_sha256')
+        if old_digest == clean['content_sha256']:
+            row['content_seen_since'] = before.get('content_seen_since', now)
+            row['last_change_observed'] = before.get('last_change_observed')
+        else:
+            row['content_seen_since'] = now
+            row['last_change_observed'] = now if old_digest else None
     return row
 
 
 def with_ages(row, now):
     visible = dict(row)
+    visible.pop('content_sha256', None)
     # Sub-Store's expiry and replay cache do not identify the time of its origin fetch.
     visible['cache_age_seconds'] = None
-    for key, field in (('last_fresh_success', 'fresh_age_seconds'), ('snapshot_at', 'snapshot_age_seconds')):
+    for key, field in (('last_fresh_success', 'fresh_age_seconds'), ('snapshot_at', 'snapshot_age_seconds'),
+                       ('last_success', 'verified_age_seconds'),
+                       ('last_change_observed', 'change_observed_age_seconds')):
         when = row.get(key)
         visible[field] = round(now - when) if when is not None and 0 <= now - when else None
         visible[key] = when
+    since = row.get('content_seen_since')
+    last = row.get('last_success')
+    visible['content_seen_since'] = since
+    visible['matching_sample_span_seconds'] = (round(last - since)
+                                               if since is not None and last is not None and since <= last <= now
+                                               else None)
+    basis = row.get('snapshot_time_basis') if visible['snapshot_age_seconds'] is not None else None
+    visible['snapshot_time_basis'] = basis or 'unknown'
+    visible['generated_at'] = visible['snapshot_at'] if basis == 'generated' else None
+    visible['generation_age_seconds'] = visible['snapshot_age_seconds'] if basis == 'generated' else None
     return visible
 
 

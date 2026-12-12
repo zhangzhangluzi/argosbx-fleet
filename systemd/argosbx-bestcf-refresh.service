@@ -5,4 +5,6 @@ After=network-online.target sub-store.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/bestcf_refresh.py
-TimeoutStartSec=75
+# Input validation (27s), main and three parallel pairs of exports (60s),
+# two rounds of public probes (12s), plus parsing and durable observations.
+TimeoutStartSec=120

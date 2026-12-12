@@ -266,14 +266,8 @@ class GeoRulesTests(unittest.TestCase):
         self.assertIn('fleet_lkg_file stash-modern.yaml', lkg)
         self.assertIn('fleet_lkg_file shadowrocket-config.conf', lkg)
         self.assertIn('fleet_lkg_file {http.vars.fleet_lkg_format}.txt', lkg)
-        # Ensure Stash legacy regex matches legacy UAs and NOT Stash/3.6.0.
-        pat = re.compile(country_routes.LKG_LEGACY_STASH)
-        self.assertTrue(pat.search('Stash/3.4.0 CFNetwork'))
-        self.assertTrue(pat.search('Stash/3.5.0'))
-        self.assertTrue(pat.search('StashMac/4.2.0'))
-        self.assertTrue(pat.search('Stash/4.2.0 Darwin'))
-        self.assertIsNone(pat.search('Stash/3.6.0'))
-        self.assertIsNone(pat.search('StashMac/4.3.0'))
+        self.assertIn('!' + country_routes.stash_modern_expression(
+            '{http.request.header.User-Agent}', unified=True), lkg)
         # Replacing an existing LKG block stays idempotent.
         self.assertEqual(country_routes.lkg_render(lkg), lkg)
         raw = '/PRIVATE_DOWNLOAD_TOKEN_1234567890/download/collection/all'

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the existing private seven-region subscription and report regressions."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
@@ -19,7 +20,7 @@ from dns_policy import shadowrocket_play_policy
 from seven_consistency import compare_members, uri_endpoint, vless_endpoint, yaml_endpoint
 import seven_lkg
 from storage import atomic, lock, save
-from subscription_health import checked_variant, decode_uri_lines, probe_profile, read_config
+from subscription_health import checked_variant, decode_uri_lines, legacy_stash_supported, probe_profile, read_config
 
 STATE = Path('/var/lib/sub-store/sub-store.json')
 ORIGIN = 'http://127.0.0.1:3001'
@@ -73,6 +74,27 @@ def members_of(group, groups, nodes):
         raise RefreshError('invalid-member', region=group)
     if len(members) != len(set(members)):
         raise RefreshError('duplicate-member', region=group)
+    return members
+
+
+def check_partition(members, variant, nodes=None):
+    """Each user-visible node belongs to exactly one region, including after projection."""
+    seen = Counter(name for region in members.values() for name in region)
+    unassigned = set(nodes or ()) - seen.keys()
+    if nodes:
+        # Historical chain exports also have internal dialers. Only allow
+        # dialers actually used by a verified Japan chain, never prefix alone.
+        dialers = {nodes[name].get('dialer-proxy') for name in members[JAPAN]}
+        unassigned = {n for n in unassigned if not (n.startswith('CF入口-') and n in dialers)}
+    overlap = sum(count > 1 for count in seen.values())
+    if unassigned or overlap:
+        raise RefreshError('invalid-region-partition', variant=variant, unassigned=len(unassigned),
+                           overlap=overlap)
+
+
+def regions_of(nodes, groups, variant):
+    members = {region: members_of(region, groups, nodes) for region in REGIONS}
+    check_partition(members, variant, nodes)
     return members
 
 
@@ -166,7 +188,7 @@ def state_key(history):
     return path.read_bytes()
 
 
-def policy_members(body):
+def policy_members(body, *, strict=True):
     checked_variant(body, 'shadowrocket-config', {})
     text = body.decode('utf-8')
     if shadowrocket_play_policy(text) != text:
@@ -183,6 +205,8 @@ def policy_members(body):
         if any(not member.strip() for member in names) or len(names) != len(set(names)):
             raise RefreshError('invalid-policy-members', region=name)
         groups[name] = names
+    if strict:
+        check_partition(groups, 'shadowrocket-config')
     return groups
 
 
@@ -190,7 +214,7 @@ def policy_counts(body):
     return {region: len(names) for region, names in policy_members(body).items()}
 
 
-def uri_members(body):
+def uri_members(body, *, strict=True):
     lines, names = decode_uri_lines(body)
     if not all(names) or len(names) != len(set(names)):
         raise RefreshError('invalid-or-duplicate-uri-node')
@@ -205,6 +229,10 @@ def uri_members(body):
                 if name.startswith(prefix):
                     members[group][name] = line
                     break
+    if strict:
+        unassigned = len(names) - sum(len(items) for items in members.values())
+        if unassigned:
+            raise RefreshError('invalid-uri-partition', unassigned=unassigned)
     return members
 
 
@@ -212,35 +240,33 @@ def uri_counts(body):
     return {region: len(names) for region, names in uri_members(body).items()}
 
 
-def legacy_stash_supported(node):
-    # Match the published stashCompatibleProxies projection.
-    return (node.get('network') != 'xhttp'
-            and (node.get('type') != 'vless' or not node.get('encryption') or node['encryption'] == 'none'))
-
-
 def compare_formats(nodes, groups, bodies):
-    reference = {region: members_of(region, groups, nodes) for region in REGIONS}
+    reference = regions_of(nodes, groups, 'clash')
     results = {}
     for variant, body in bodies.items():
         if variant == 'clash':
             continue
         if variant.startswith('stash-'):
             _, exported, exported_groups = profile(body)
+            members = regions_of(exported, exported_groups, variant)
             expected = {
                 region: {name: yaml_endpoint(nodes[name]) for name in names
                          if variant != 'stash-legacy' or legacy_stash_supported(nodes[name])}
                 for region, names in reference.items()
             }
             actual = {
-                region: {name: yaml_endpoint(exported[name])
-                         for name in members_of(region, exported_groups, exported)} for region in REGIONS
+                region: {name: yaml_endpoint(exported[name]) for name in members[region]} for region in REGIONS
             }
         elif variant == 'shadowrocket-config':
             policy = policy_members(body)
             expected = {region: dict.fromkeys(names) for region, names in reference.items()}
             actual = {region: dict.fromkeys(policy.get(region, ())) for region in REGIONS}
         else:
-            exported = uri_members(body)
+            try:
+                exported = uri_members(body)
+            except RefreshError as error:
+                error.details['variant'] = variant
+                raise
             expected = {region: {name: vless_endpoint(nodes[name]) for name in names}
                         for region, names in reference.items()}
             actual = {region: {name: uri_endpoint(uri) for name, uri in items.items()}
@@ -253,7 +279,7 @@ def compare_formats(nodes, groups, bodies):
     return results
 
 
-def variant_counts(body, variant):
+def variant_counts(body, variant, *, strict=True):
     if variant.startswith('stash-'):
         checked_variant(body, variant, {})
         doc, nodes, groups = profile(body)
@@ -262,10 +288,12 @@ def variant_counts(body, variant):
         required = 'geosite:cn' if variant == 'stash-legacy' else 'rule-set:国内域名'
         if required not in dns:
             raise RefreshError('invalid-stash-version-policy')
+        if strict:
+            return {r: len(m) for r, m in regions_of(nodes, groups, variant).items()}
         return {region: len(members_of(region, groups, nodes)) for region in REGIONS}
     if variant == 'shadowrocket-config':
-        return policy_counts(body)
-    return uri_counts(body)
+        return {r: len(m) for r, m in policy_members(body, strict=strict).items()}
+    return {r: len(m) for r, m in uri_members(body, strict=strict).items()}
 
 
 def capture_variants(body, state, token, expected, *, headers_out=None):
@@ -290,7 +318,9 @@ def capture_variants(body, state, token, expected, *, headers_out=None):
         options = {} if headers_out is None else {'headers_out': metadata}
         data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path, **options)
         try:
-            counts = variant_counts(data, variant)
+            # Extra/overlapping entries withhold publication in compare_formats.
+            # Do not mark a previously verified snapshot as degraded for that.
+            counts = variant_counts(data, variant, strict=False)
             reference_counts = legacy_expected if variant == 'stash-legacy' else expected
             for region, count in reference_counts.items():
                 seen = counts.get(region, 0)
@@ -328,7 +358,8 @@ def formats_consistency(comparisons):
     return not any(counts)
 
 
-def record_observation(history, batch, now, counts, previous, comparisons, cache, published):
+def record_observation(history, batch, now, counts, previous, comparisons, cache, published, *,
+                       rendered=False, delivery=None):
     """Persist an observation-only baseline separate from the existing release checks."""
     location = history.with_suffix('.p1.json')
     old = json.loads(location.read_text()) if location.exists() else {'schema': 1}
@@ -379,23 +410,60 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
                     alerted_low = initial
                 latest[variant][region] = {**row, 'alerted_low': alerted_low}
     snapshot = seven_lkg.snapshot_status(cache) if cache is not None else None
+    retained = bool(snapshot and snapshot['available'] and not published)
+    published_batch = batch if published else None
+    if retained:
+        published_batch = old.get('published_batch') or (old.get('batch') if old.get('published') else None)
+    status = {'renderer_complete': rendered, 'published': published, 'snapshot': snapshot,
+              'previous_retained': retained, 'published_batch': published_batch, 'delivery': delivery}
     # A partial round leaves unsampled formats untouched and visible as missing.
-    log('seven-region-observation', batch=batch, mode='observe', published=published, counts=samples,
+    log('seven-region-observation', batch=batch, mode='observe', counts=samples,
         reference_at=reference['recorded_at'] if reference else None, reference_initialized=initialized,
-        formats_consistent=consistent, snapshot=snapshot)
+        formats_consistent=consistent, **status)
     if comparisons:
         log('seven-region-format-consistency', batch=batch, level='info' if consistent else 'warning',
             formats=comparisons, policy_coverage='membership')
     save(location, {'schema': 1, 'reference': reference, 'checked_at': now, 'batch': batch,
-                    'latest_observed': latest, 'published': published,
-                    'formats_consistent': consistent, 'snapshot': snapshot})
+                    'latest_observed': latest, 'formats_consistent': consistent, **status})
     if drops:
         log('seven-region-reference-drop', batch=batch, level='warning', formats=drops)
     if recoveries:
         log('seven-region-reference-recovered', batch=batch, level='info', formats=recoveries)
 
 
-def observe_paths(config_path, token, batch, source, *, database, previous_checked_at=0):
+def delivery_probe(url, path, batch, agent, variant, expected, published):
+    """Separate transport success from equality with this batch, even on fallback."""
+    observed = None
+
+    def validate(body):
+        nonlocal observed
+        kind = 'shadowrocket' if variant == 'raw' else variant
+        digest, count = checked_variant(body, kind, {})
+        if variant == 'clash':
+            _, nodes, groups = profile(body)
+            check_japan(nodes, groups)
+            regions_of(nodes, groups, variant)
+        else:
+            counts = variant_counts(body, variant)
+            if not all(counts.get(region) for region in REGIONS):
+                raise RefreshError('incomplete-variant-regions')
+            count = sum(counts.values())
+        observed = digest
+        return digest, count
+
+    result, _ = probe_profile(url, path, 'us', batch, agent, validate, timeout=5,
+                              fallback_source=seven_lkg.FALLBACK_SOURCE,
+                              primary_source=seven_lkg.PRIMARY_SOURCE)
+    # The content can equal a retained snapshot when nothing changed. Do not
+    # report that as a fresh publication, or replace the old latency cohort.
+    matches = observed == expected if observed is not None and expected is not None else None
+    result.update(matches_rendered=matches, current_delivery=bool(
+        published and matches and result['passed'] and result.get('stage') == 'static_primary'))
+    return result
+
+
+def observe_paths(config_path, token, batch, source, *, database, previous_checked_at=0,
+                  bodies=None, published=False):
     config = read_config(config_path)
     if config['observer'] != 'us':
         return
@@ -403,53 +471,62 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
     url = urlunsplit((origin.scheme, origin.netloc, seven_lkg.COLLECTION,
                      urlencode({'token': token, 'target': 'ClashMeta'}), ''))
 
-    def validate(body):
-        digest, count = checked_variant(body, 'clash', {})
-        _, nodes, groups = profile(body)
-        check_japan(nodes, groups)
-        for region in REGIONS:
-            members_of(region, groups, nodes)
-        return digest, count
+    def expected_digest(variant):
+        if not bodies or variant not in bodies:
+            return None
+        try:
+            return checked_variant(bodies[variant], 'shadowrocket' if variant == 'raw' else variant, {})[0]
+        except Exception as error:
+            log('seven-region-digest-failed', batch=batch, level='warning', variant=variant,
+                error_type=type(error).__name__)
+            return None
+
+    expected = expected_digest('clash')
 
     def check_path(path):
-        result, _ = probe_profile(url, path, 'us', batch, 'FlClash/0.9.1', validate, timeout=5,
-                                  fallback_source=seven_lkg.FALLBACK_SOURCE, primary_source=seven_lkg.PRIMARY_SOURCE)
-        return result
+        return delivery_probe(url, path, batch, 'FlClash/0.9.1', 'clash', expected, published)
+
+    def status(row):
+        return {k: row.get(k) for k in ('stage', 'passed', 'servable', 'matches_rendered', 'current_delivery')}
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         observations = list(pool.map(check_path, ('caddy-origin', 'public')))
-    log('seven-region-probe-batch', batch=batch, observations=[source, *observations])
+    delivery = {row['path']: status(row) for row in observations}
+    log('seven-region-probe-batch', batch=batch, observations=[source, *observations],
+        level='info' if all(row['current_delivery'] for row in observations) else 'warning')
 
     # Keep the original per-batch Clash comparison and sample only one additional public format per hour.
     slot = int(time.time()) // 1800
     if not source['passed'] or slot % 2 or (previous_checked_at and previous_checked_at // 1800 == slot):
-        return
+        return delivery
     alternatives = tuple(name for name in seven_lkg.VARIANTS if name != 'clash')
     variant = alternatives[slot // 2 % len(alternatives)]
     share, _, target, agent = seven_lkg.VARIANTS[variant]
-    query = {'token': (token if share == seven_lkg.COLLECTION else
-                       seven_lkg.share_token(database, share.rsplit('/', 1)[-1], 'file'))}
-    if target:
-        query['target'] = target
-    variant_url = urlunsplit((origin.scheme, origin.netloc, share, urlencode(query), ''))
-
-    def validate_variant(body):
-        counts = variant_counts(body, variant)
-        if not all(counts.get(region) for region in REGIONS):
-            raise RefreshError('incomplete-variant-regions')
-        return hashlib.sha256(body).hexdigest(), sum(counts.values())
-
-    result, _ = probe_profile(variant_url, 'public', 'us', batch, agent, validate_variant, timeout=5,
-                              fallback_source=seven_lkg.FALLBACK_SOURCE, primary_source=seven_lkg.PRIMARY_SOURCE)
-    log('seven-region-format-probe', batch=batch, variant=variant, observation=result)
+    try:
+        query = {'token': (token if share == seven_lkg.COLLECTION else
+                           seven_lkg.share_token(database, share.rsplit('/', 1)[-1], 'file'))}
+        if target:
+            query['target'] = target
+        variant_url = urlunsplit((origin.scheme, origin.netloc, share, urlencode(query), ''))
+        result = delivery_probe(variant_url, 'public', batch, agent, variant, expected_digest(variant), published)
+    except Exception as error:
+        # Missing policy authorization must not erase the already observed Clash pair.
+        result = {'path': 'public', 'observer': 'us', 'batch': batch, 'stage': 'setup',
+                  'passed': False, 'servable': False, 'current_delivery': False,
+                  'matches_rendered': None, 'error_type': type(error).__name__}
+    delivery['public/' + variant] = status(result)
+    log('seven-region-format-probe', batch=batch, variant=variant, observation=result,
+        level='info' if result['current_delivery'] else 'warning')
+    return delivery
 
 
 def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None, preferred_config=None):
     history = Path(history)
     batch = uuid4().hex
     token = None
-    counts, comparisons = {}, {}
-    published = False
+    counts, comparisons, bodies = {}, {}, {}
+    published = rendered = observation_failed = False
+    delivery = None
     with lock(history.with_suffix('.lock'), timeout=2):
         previous = json.loads(history.read_text()) if history.exists() else {}
         if cache is not None and owner is None:
@@ -473,22 +550,25 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             observed = observation(nodes, groups, state_key(history))
             counts = {k: len(v) for k, v in observed.items()}
             source_ms = round(1000 * (time.monotonic() - started), 1)
+            bodies['clash'] = body
             changes = compare(previous.get('groups', {}), observed)
             if changes:
-                log('seven-region-members', changes=changes)
+                log('seven-region-members', batch=batch, changes=changes)
             drops = {group: row for group, row in changes.items() if row['after'] < row['before']}
             if drops:
-                log('seven-region-drop', level='warning', changes=drops)
+                log('seven-region-drop', batch=batch, level='warning', changes=drops)
             if any(2 * row['after'] <= row['before'] for row in drops.values()):
                 raise RefreshError('material-node-drop', regions=list(drops))
             if cache is not None:
                 headers = {'clash': metadata}
                 bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers)
+                rendered = True
                 try:
                     comparisons = compare_formats(nodes, groups, bodies)
                 except Exception as error:
+                    details = error.details if isinstance(error, RefreshError) else {}
                     log('seven-region-comparison-failed', batch=batch, level='warning',
-                        error_type=type(error).__name__)
+                        error_type=type(error).__name__, **details)
                 consistent = formats_consistency(comparisons)
                 if consistent is True:
                     seven_lkg.publish(cache, bodies, tokens, owner, headers=headers)
@@ -497,31 +577,41 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                     # Keep the last verified generation on its original expiry schedule.
                     log('seven-region-snapshot-withheld', batch=batch, level='warning',
                         reason='comparison-incomplete' if consistent is None else 'format-mismatch')
+            else:
+                rendered = True
             save(history, {'checked_at': int(time.time()), 'groups': observed})
         except (RefreshError, yaml.YAMLError):
             if cache is not None:
                 seven_lkg.mark_degraded(cache, owner)
             raise
         finally:
-            if cache is not None:
-                try:
-                    record_observation(history, batch, int(time.time()), counts, previous.get('groups', {}),
-                                       comparisons, cache, published)
-                except Exception as error:
-                    log('seven-region-observation-failed', batch=batch, level='warning',
-                        error_type=type(error).__name__)
             if probe_config is not None and token is not None:
                 source = {'path': 'sub-store', 'passed': bool(counts), 'batch': batch,
+                          'renderer_complete': rendered, 'snapshot_published': published,
                           'stage': 'profile' if counts else 'source_error'}
                 if counts:
                     source.update(nodes=len(nodes), elapsed_ms={'profile': source_ms})
                 try:
-                    observe_paths(probe_config, token, batch, source, database=database,
-                                  previous_checked_at=previous.get('checked_at', 0))
+                    delivery = observe_paths(probe_config, token, batch, source, database=database,
+                                             previous_checked_at=previous.get('checked_at', 0),
+                                             bodies=bodies, published=published)
                 except Exception as error:
                     log('seven-region-probe-failed', batch=batch, level='warning',
                         error_type=type(error).__name__)
-        log('seven-region-healthy', batch=batch, nodes=len(nodes), regions=counts,
+            if cache is not None:
+                try:
+                    record_observation(history, batch, int(time.time()), counts, previous.get('groups', {}),
+                                       comparisons, cache, published, rendered=rendered, delivery=delivery)
+                except Exception as error:
+                    observation_failed = True
+                    log('seven-region-observation-failed', batch=batch, level='warning',
+                        error_type=type(error).__name__)
+        delivered = all(row['current_delivery'] for row in delivery.values()) if delivery else None
+        healthy = (not observation_failed and (cache is None or published)
+                   and (probe_config is None or delivered is True))
+        log('seven-region-healthy' if healthy else 'seven-region-partial', batch=batch,
+            level='info' if healthy else 'warning', nodes=len(nodes), regions=counts,
+            renderer_complete=rendered, current_delivery=delivered,
             snapshot_variants=len(seven_lkg.VARIANTS) if published else 0, snapshot_published=published)
         return entrances, exits
 

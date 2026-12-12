@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -5,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bestcf_refresh
@@ -55,7 +59,7 @@ class SubscriptionHealthTests(unittest.TestCase):
             self.assertTrue(recorded['profile_consistent'])
             self.assertNotIn('private-token', state.read_text())
 
-            with patch.object(subscription_health, 'measure', side_effect=lambda c, path, batch: {
+            with patch.object(subscription_health, 'measure', side_effect=lambda c, path, batch, **kw: {
                     'passed': True, 'profile_sha256': path, 'batch': batch}):
                 self.assertEqual(subscription_health.main(config, state, force=True), 1)
             self.assertFalse(json.loads(state.read_text())['profile_consistent'])
@@ -193,57 +197,181 @@ class VariantAndLkgTests(unittest.TestCase):
         self.assertEqual(subscription_health.checked_variant(self.sr_config, 'shadowrocket-config', self.cfg['minimum_by_prefix'])[1], 8)
         self.assertEqual(subscription_health.checked_variant(b'trojan://pw@d.example:443#TW-1\n', 'shadowrocket-tw', {})[1], 1)
 
+    def _matrix(self):
+        self.cfg['country_prefixes'] = {'jp': ['JP-', 'tokyo-'], 'us': ['US-'], 'tw': ['TW-']}
+        self.cfg['minimum_by_prefix'].update({'TW-': 1, 'tokyo-': 1})
+        self.cfg['original_stash_url'] = 'https://raw.example.com:8443/' + 's' * 24 + '/download/collection/all?target=Stash'
+        profile = yaml.safe_load(self.clash_yaml)
+        profile['proxies'].extend([
+            {'name': 'TW-1', 'type': 'trojan', 'server': 'd.example', 'port': 443},
+            {'name': 'tokyo-1', 'type': 'vless', 'server': 'e.example', 'port': 443},
+        ])
+        members = {'地区-日本': ['JP-1', 'JP-2', 'tokyo-1'], '地区-美国': ['US-1'], '地区-台湾': ['TW-1']}
+        profile['proxy-groups'].extend({'name': k, 'proxies': v, 'type': 'url-test'} for k,v in members.items())
+        groups = '\n'.join(k + ' = url-test, ' + ', '.join(v) + ', url=https://test.invalid/x, interval=1800'
+                           for k,v in members.items())
+        text = self.sr_config.decode().replace('Auto = url-test', groups)
+        uris = self.sr_plain.splitlines() + [b'vless://id@e.example:443#tokyo-1']
+        full = yaml.safe_dump(profile).encode()
+        profile['proxies'].pop(1)
+        members['地区-日本'].remove('JP-2')
+        return {'clash.yaml': full, 'stash-modern.yaml': full, 'stash-legacy.yaml': yaml.safe_dump(profile).encode(),
+                'shadowrocket.txt': b'\n'.join(uris), 'shadowrocket-config.conf': text.encode(),
+                'shadowrocket-jp.txt': b'\n'.join(uris[:2] + uris[4:]), 'shadowrocket-us.txt': uris[2],
+                'shadowrocket-tw.txt': uris[3]}
+
+    def test_per_country_membership_disallows_duplicates_mixed_or_incomplete_sources(self):
+        matrix = self._matrix()
+        minimum = self.cfg['minimum_by_prefix']
+        japan = matrix['shadowrocket-jp.txt']
+        for sample in (japan + b'\n' + matrix['shadowrocket-us.txt'], japan.splitlines()[0],
+                       japan + b'\n' + japan, b'\n'.join(japan.splitlines()[:2])):
+            with self.assertRaises(ValueError):
+                subscription_health.checked_variant(sample, 'shadowrocket-jp', minimum)
+        no_tw = b'\n'.join(x for x in matrix['shadowrocket.txt'].splitlines() if b'#TW-' not in x)
+        with self.assertRaises(ValueError):
+            subscription_health.checked_variant(no_tw, 'shadowrocket', minimum)
+
+    def test_cross_format_membership_and_country_uri_credentials(self):
+        matrix = self._matrix()
+        subscription_health.validate_matrix(self.cfg, matrix)
+        for key, before, after in [('shadowrocket-jp.txt', b'pw@', b'other@'),
+                                   ('shadowrocket-config.conf', b', tokyo-1', b''),
+                                   ('stash-modern.yaml', b'tokyo-1', b'tokyo-2'),
+                                   ('stash-modern.yaml', b'e.example', b'f.example'),
+                                   ('stash-legacy.yaml', b'e.example', b'f.example'),
+                                   ('stash-legacy.yaml', b'TW-1', b'JP-1')]:
+            candidate = matrix[key].replace(before, after)
+            self.assertNotEqual(candidate, matrix[key])
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                subscription_health.validate_matrix(self.cfg, {**matrix, key: candidate})
+
+    def test_bad_original_url_and_missing_prefix_minimum(self):
+        self._matrix()
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / 'config.json'
+            for override in [
+                {'minimum_by_prefix': {'JP-': 2, 'US-': 1, 'tokyo-': 1}},
+                {'original_stash_url': self.cfg['original_stash_url'] + '&target=URI'},
+                {'country_prefixes': {'jp': ['JP-', 'tokyo-'], 'us': ['US-', 'TW-'], 'tw': ['TW-']}},
+            ]:
+                file.write_text(json.dumps({**self.cfg, **override}))
+                with self.assertRaises(ValueError):
+                    subscription_health.read_config(file)
+
+    def test_one_existing_timer_retries_failed_batches_earlier(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, state = Path(directory) / 'cfg', Path(directory) / 'state'
+            config.write_text(json.dumps(self.cfg))
+            for last_ok, age, expected in ((False, 299, False), (False, 300, True),
+                                           (True, 300, False), (True, 1800, True)):
+                state.write_text(json.dumps({'last_started': 100, 'passed': last_ok}))
+                before = state.read_bytes()
+                with patch.object(subscription_health.time, 'time', return_value=100 + age), \
+                        patch.object(subscription_health, 'measure', return_value={
+                            'passed': True, 'profile_sha256': 'good'}) as measure:
+                    self.assertEqual(subscription_health.main(config, state), 0)
+                self.assertEqual(measure.called, expected)
+                if not expected:
+                    self.assertEqual(state.read_bytes(), before)
+
+    def test_deadline_stops_network_calls(self):
+        with patch.object(subscription_health.time, 'monotonic', return_value=99), \
+                patch.object(subscription_health, 'measure') as request:
+            row = subscription_health._probe(self.cfg, 'public', 'batch', 100)
+        request.assert_not_called()
+        self.assertEqual(row['stage'], 'batch_deadline')
+        self.assertFalse(row['passed'])
+
+    def test_both_stash_downloads_must_agree(self):
+        matrix = self._matrix()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / 'config.json'
+            config.write_text(json.dumps(self.cfg))
+
+            def read(config, path, batch, *, timeout, variant, capture, override_url):
+                if capture is not None:
+                    capture.update(matrix)
+                digest = 'changed' if path == 'original-download' else 'good'
+                return {'variant': variant, 'path': path, 'passed': True, 'profile_sha256': digest}
+
+            with patch.object(subscription_health, 'measure_variant', side_effect=read), \
+                    patch.object(subscription_health, 'measure', return_value={
+                        'passed': True, 'profile_sha256': 'good'}), patch('unified_lkg.stage') as stage:
+                self.assertEqual(subscription_health.main(config, root/'state.json', lkg_dir=root/'stage',
+                                                          countries=('jp', 'us', 'tw')), 1)
+            stage.assert_not_called()
+            self.assertEqual(json.loads((root/'state.json').read_text())['reason'], 'profile_mismatch')
+
     def test_matrix_lkg_staging_sync_and_preserves_good_cache_on_failure(self):
+        import unified_lkg
+        matrix = self._matrix()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cfg_path = root / 'sub.json'
             cfg_path.write_text(json.dumps(self.cfg))
-            state_path = root / 'state.json'
-            lkg_stage = root / 'stage'
-            lkg_pub = root / 'pub'
+            state = root / 'state.json'
+            stage = root / 'stage'
+            pub = root / 'pub'
+            calls = []
+            log = io.StringIO()
 
             def fake_run(cmd, **kwargs):
                 url = json.loads(kwargs['input'].decode().split('=', 1)[1])
+                self.assertNotIn('s' * 24, repr(cmd))
                 ua = cmd[cmd.index('--user-agent') + 1]
+                calls.append(url)
                 footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05'
-                if 'format=stash' in url:
-                    body = self.legacy_yaml if 'Stash/3.4.0' in ua else self.clash_yaml
-                elif 'format=shadowrocket-config' in url:
-                    body = self.sr_config
-                elif 'format=shadowrocket-jp' in url:
-                    body = b'hysteria2://pw@a.example:443#JP-1\n'
-                elif 'format=shadowrocket' in url:
-                    body = self.sr_plain
+                if url == self.cfg['original_stash_url'] and calls.count(url) == 1:
+                    return subprocess.CompletedProcess(cmd, 28, b'\n000 0 0.01 0.02 0 0 5', b'')
+                if 'format=stash' in url or url == self.cfg['original_stash_url']:
+                    name = 'stash-legacy.yaml' if 'Stash/3.4.0' in ua else 'stash-modern.yaml'
+                elif '?format=shadowrocket' in url:
+                    name = subscription_health.variant_spec(url.split('format=')[1])[2]
                 else:
-                    body = self.clash_yaml
-                return subprocess.CompletedProcess(cmd, 0, body + footer, b'')
+                    name = 'clash.yaml'
+                return subprocess.CompletedProcess(cmd, 0, matrix[name] + footer, b'')
+
+            def run(force):
+                return subscription_health.main(cfg_path, state, force=force, lkg_dir=stage,
+                                                countries=('jp', 'us', 'tw'))
 
             with patch.object(subscription_health.subprocess, 'run', side_effect=fake_run), \
-                    patch.object(subscription_health, 'check_profile'):
-                rc = subscription_health.main(cfg_path, state_path, force=True, lkg_dir=lkg_stage, countries=('jp',))
-                self.assertEqual(rc, 0)
-                for fname in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml',
-                              'shadowrocket.txt', 'shadowrocket-config.conf', 'shadowrocket-jp.txt'):
-                    p = lkg_stage / fname
-                    self.assertTrue(p.exists(), fname)
-                    self.assertEqual(p.stat().st_mode & 0o777, 0o644)
-                (lkg_stage / 'evil.txt').write_text('ignore')
-                synced = subscription_health.sync_lkg(lkg_stage, lkg_pub)
-                self.assertEqual(synced['synced'], 6)
-                self.assertFalse((lkg_pub / 'evil.txt').exists())
+                    patch.object(subscription_health.time, 'sleep'), contextlib.redirect_stdout(log):
+                self.assertEqual(run(True), 0, log.getvalue())
+                report = json.loads(state.read_text())
+                self.assertTrue(report['staged'])
+                self.assertEqual(report['recovered'], 1)
+                row = next(r for r in report['variants'] if r['path'] == 'original-download')
+                self.assertEqual(row['first_attempt']['stage'], 'tls')
+                self.assertEqual(row['first_attempt']['elapsed_ms']['total'], 5000)
+                self.assertEqual(calls.count(self.cfg['original_stash_url']), 2)
+                self.assertNotIn('s' * 24, state.read_text() + log.getvalue())
+                self.assertIn('"stage":"tls"', log.getvalue())
+                previous = (stage / 'active').resolve()
+                for name in matrix:
+                    self.assertEqual((stage / 'active' / name).read_bytes(), matrix[name])
+                    self.assertEqual((stage / 'active' / name).stat().st_mode & 0o777, 0o600)
+                (stage / 'evil.txt').write_text('ignore')
+                synced = unified_lkg.sync(stage, pub)
+                self.assertEqual(synced['synced'], 8)
+                self.assertFalse((pub / 'active' / 'evil.txt').exists())
+                for name in matrix:
+                    self.assertEqual((pub / 'active' / name).read_bytes(), matrix[name])
+                    self.assertEqual((pub / 'active' / name).stat().st_mode & 0o777, 0o640)
 
-                prev_legacy = (lkg_stage / 'stash-legacy.yaml').read_bytes()
-
-                def fail_legacy(cmd, **kw):
-                    ua = cmd[cmd.index('--user-agent') + 1]
-                    if 'Stash/3.4.0' in ua:
-                        return subprocess.CompletedProcess(cmd, 0, b'bad\n502 0 0.01 0.02 0.03 0.04 0.05', b'')
-                    return fake_run(cmd, **kw)
-
-                with patch.object(subscription_health.subprocess, 'run', side_effect=fail_legacy):
-                    rc2 = subscription_health.main(cfg_path, state_path, force=True, lkg_dir=lkg_stage, countries=('jp',))
-                    self.assertEqual(rc2, 1)
-                self.assertEqual((lkg_stage / 'stash-legacy.yaml').read_bytes(), prev_legacy)
+                matrix['shadowrocket-jp.txt'] = matrix['shadowrocket-jp.txt'].replace(b'pw@', b'changed@')
+                self.assertEqual(run(True), 1)
+                self.assertEqual(json.loads(state.read_text())['reason'], 'country_or_client_projection')
+                matrix['stash-legacy.yaml'] = b'invalid'
+                self.assertEqual(run(True), 1)
+                self.assertFalse(json.loads(state.read_text())['staged'])
+                call_count = len(calls)
+                self.assertEqual(run(False), 0)
+                self.assertEqual(len(calls), call_count)
+                self.assertEqual((stage / 'active').resolve(), previous)
+                self.assertEqual(unified_lkg.sync(stage, pub)['synced'], 0)
 
     def test_static_fallback_is_never_captured_as_fresh(self):
         footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05\tlkg-cache\t\t'

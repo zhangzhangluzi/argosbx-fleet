@@ -235,11 +235,27 @@ LKG_START = '# BEGIN FLEET SUB LKG'
 LKG_END = '# END FLEET SUB LKG'
 SEVEN_LKG_MARKER = '# FLEET SEVEN LKG'
 SEVEN_PRIMARY_MARKER = '# FLEET SEVEN STATIC PRIMARY'
-LKG_LEGACY_STASH = (
-    r'(?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|'
-    r'\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|'
-    r'\bstash[/\s]+4\.[0-2](?:\.|\s|$).*darwin)'
-)
+
+
+def stash_modern_expression(agent, *, unified):
+    """Caddy equivalent of stashVersionCheck plus the unified FILE_FULL_GUARD."""
+    def match(pattern):
+        return f'{agent}.matches({json.dumps("(?i)" + pattern)})'
+
+    version = r'\bstash(?:[\s_-]?mac)?[/\s]+0*'
+    mac_hint = match(r'stash[\s_-]?mac|macos|mac os x')
+    major_four_or_more = match(version + r'(?:[4-9]|[1-9][0-9]+)\.[0-9]+')
+    mobile_hint = match(r'iphone|ipad|ios|tvos')
+    mac = f'({mac_hint} || ({major_four_or_more} && !{mobile_hint}))'
+    mobile_ok = match(version + r'(?:3\.0*(?:[6-9]|[1-9][0-9]+)|(?:[4-9]|[1-9][0-9]+)\.[0-9]+)')
+    mac_ok = match(version + r'(?:4\.0*(?:[3-9]|[1-9][0-9]+)|(?:[5-9]|[1-9][0-9]+)\.[0-9]+)')
+    modern = f'(({mac} && {mac_ok}) || (!{mac} && {mobile_ok}))'
+    if unified:
+        # An explicitly requested unified artifact defaults to the full export.
+        # The independent seven-region share requires a known supported client.
+        known = match(version + r'[0-9]+\.[0-9]+')
+        return f'(!{known} || {modern})'
+    return modern
 
 
 def lkg_admission(block):
@@ -333,19 +349,13 @@ def seven_lkg_routes(root, upstream='127.0.0.1:3001', *, primary=False, socket_p
     stash = match(agent, r'(?i)\bstash(?:mac)?(?:[\s/_-]|$)')
     clash = match(agent, r'(?i)(flclash|mihomo|clash)')
     rocket = match(agent, r'(?i)shadowrocket')
-    version = r'(?i)\bstash(?:[\s_-]?mac)?[/\s]+'
-    mac_hint = match(agent, r'(?i)(stash[ _-]?mac|macos|mac os x)')
-    mac_version = match(agent, version + r'(?:[4-9]|[1-9][0-9]+)\.[0-9]+')
-    mobile_hint = match(agent, r'(?i)(iphone|ipad|ios|tvos)')
-    mac = f'({mac_hint} || ({mac_version} && !{mobile_hint}))'
-    modern_mobile = match(agent, version + r'(?:3\.(?:[6-9]|[1-9][0-9]+)|(?:[4-9]|[1-9][0-9]+)\.[0-9]+)\b')
-    modern_mac = match(agent, version + r'(?:4\.(?:[3-9]|[1-9][0-9]+)|(?:[5-9]|[1-9][0-9]+)\.[0-9]+)\b')
+    modern = stash_modern_expression(agent, unified=False)
     stash_variant = f'(({auto} && {stash}) || {match(target, "(?i)^stash$")})'
     clash_target = match(target, r'(?i)^(clashmeta|clash\.meta|meta|mihomo)$')
     choices = (
         ('clash', f'({auto} && {clash}) || {clash_target}', 'clash.yaml'),
         ('stash_legacy', stash_variant, 'stash-legacy.yaml'),
-        ('stash_modern', f'{stash_variant} && (({mac} && {modern_mac}) || (!{mac} && {modern_mobile}))',
+        ('stash_modern', f'{stash_variant} && {modern}',
          'stash-modern.yaml'),
         ('rocket', f'({auto} && {rocket}) || {match(target, "(?i)^(shadowrocket|uri)$")}', 'shadowrocket.txt'),
         ('policy', f'{path} == "{seven_lkg.POLICY}"', 'shadowrocket-config.conf'),
@@ -441,7 +451,7 @@ def lkg_routes(raw_path, seven_root=None, *, seven_primary=False):
     scope = '{http.vars.fleet_lkg_scope}'
     fmt = '{http.vars.fleet_lkg_format}'
     agent = '{http.request.header.User-Agent}'
-    legacy = f'{agent}.matches({json.dumps(LKG_LEGACY_STASH)})'
+    legacy = '!' + stash_modern_expression(agent, unified=True)
     stash = f'{agent}.matches("(?i)stash")'
     clash = f'{agent}.matches("(?i)(flclash|clash|mihomo)")'
     phone = f'{agent}.matches("(?i)shadowrocket")'
@@ -458,7 +468,9 @@ def lkg_routes(raw_path, seven_root=None, *, seven_primary=False):
         ('stash', f'(({auto} || {raw_auto}) && {stash}) || ({scope} == "unified" && {fmt} == "stash")'
                   f' || ({scope} == "raw" && {fmt}.matches("(?i)^stash$"))', 'stash-modern.yaml'),
     )
-    lines = [LKG_START]
+    # Resolve the slot on every download, even when health jobs have stopped.
+    lines = [LKG_START, 'map {time.now.unix} {fleet_unified_slot} {',
+             ' ~^([0-9]+)[0-9][0-9]$ ${1}', ' default invalid', '}']
     if raw_path:
         if not re.fullmatch(r'/[A-Za-z0-9_-]{20,}/download/collection/all', raw_path):
             raise ValueError('原 Sub-Store 下载地址不符合独立私有路由')
@@ -496,12 +508,12 @@ def lkg_routes(raw_path, seven_root=None, *, seven_primary=False):
         '   method GET HEAD',
         '   expression ' + chr(96) + f'{asset}.matches({json.dumps(fname)})' + chr(96),
         '   file {',
-        f'    root {LKG_ROOT}',
+        f'    root {LKG_ROOT}/active/{{fleet_unified_slot}}',
         f'    try_files /{asset}',
         '   }',
         '  }',
         '  handle @lkg_cached {',
-        f'   root * {LKG_ROOT}',
+        f'   root * {LKG_ROOT}/active/{{fleet_unified_slot}}',
         '   header {',
         '    Cache-Control "private, no-store"',
         '    Vary "User-Agent, Accept-Encoding"',
@@ -579,7 +591,9 @@ def lkg_raw_path(path):
 def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL, *, enable_seven=False, seven_primary=None):
     if journal.exists():
         raise ValueError('订阅缓存兜底路由有待恢复事务')
-    LKG_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
+    import unified_lkg
+    if not unified_lkg.status(LKG_ROOT)['available']:
+        raise ValueError('No fresh unified snapshot for the new routes')
     before = path.read_text()
     if enable_seven and not (seven_lkg.ROOT / 'epochs' / str(int(time.time()) // seven_lkg.SLOT_SECONDS)).is_dir():
         raise ValueError('七地区兜底缺少近期完整快照')

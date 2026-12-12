@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,112 @@ class AlertTests(unittest.TestCase):
 
 
 class BackupTests(unittest.TestCase):
+    def test_snapshot_collection_pins_data_without_archiving_token_paths(self):
+        import seven_lkg as seven
+        import unified_lkg
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+
+            def put(path, data):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                return target
+
+            now = 1234567890
+            tokens = {seven.COLLECTION: 'fixture-collection-token', seven.POLICY: 'fixture-policy-token'}
+            put('var/lib/sub-store/sub-store.json', json.dumps({'subs': [], 'tokens': [
+                {'type': 'col', 'name': 'external-seven', 'token': tokens[seven.COLLECTION]},
+                {'type': 'file', 'name': 'external-seven-shadowrocket-config', 'token': tokens[seven.POLICY]},
+            ]}).encode())
+            put('etc/caddy-sub/Caddyfile', b':8443 {}')
+            put('etc/systemd/system/argosbx-source.service.d/40-health.conf', b'[Unit]\nWants=check.service')
+            put('var/lib/argosbx-seven-preferred/japan.json', b'{"schema":1,"rows":[{}]}')
+            rule = bytes.fromhex('28b52ffd') + b'payload'
+            name = 'cn-ip-' + hashlib.sha256(rule).hexdigest() + '.mrs'
+            put('srv/argosbx/geo-rules/' + name, rule)
+            yaml = (b'proxies: [{name: JP-one}]\nproxy-groups: [{name: Auto, proxies: [JP-one]}]\n'
+                    b'rules: ["MATCH,DIRECT"]\nrule-providers: {demo: {url: https://example.org/rules/geo/'
+                    + name.encode() + b'}}\n')
+            policy = b'[General]\n[Proxy Group]\n[Rule]\nDOMAIN-SET,x,REJECT\nGEOIP,CN,DIRECT\nFINAL,DIRECT'
+            countries = {'shadowrocket-' + cc + '.txt': b'vless://x@example.org:443#' + cc.upper().encode() + b'-one'
+                         for cc in ('jp', 'us', 'tw')}
+            profiles = {'clash.yaml': yaml, 'stash-modern.yaml': yaml, 'stash-legacy.yaml': yaml,
+                        'shadowrocket.txt': b'\n'.join(countries.values()), 'shadowrocket-config.conf': policy}
+            unified = root / 'srv/argosbx/sub-lkg'
+            unified_lkg.stage(unified, {**profiles, **countries}, 'a' * 32, now)
+            (unified / 'active' / '1234').symlink_to('.')
+            regions = root / 'srv/argosbx/sub-seven-lkg'
+            with patch('seven_lkg.os.chown'), patch('storage.os.fchown'):
+                seven.publish(regions, {key: profiles.get(row[1], profiles['shadowrocket.txt'])
+                                       for key, row in seven.VARIANTS.items()}, tokens, (0, 0),
+                              now=now, headers={key: {} for key in seven.VARIANTS})
+            arc = fleetctl._collect_backup(root, now)
+            with tarfile.open(fileobj=io.BytesIO(arc), mode='r:gz') as tar:
+                files = fleetctl._read_backup(tar)
+            self.assertFalse(any('fixture-' in path or '/epochs/' in path or '/1234' in path for path in files))
+            self.assertIn(fleetctl.UNIFIED_PREFIX + 'manifest.json', files)
+            self.assertIn(fleetctl.SEVEN_PREFIX + 'response-headers.json', files)
+            files['local/servers.json'] = b'{"coordinator":"us"}'
+            self.assertEqual(fleetctl._backup_coverage(files), {
+                'rules': 1, 'seven': 6, 'unified': 8, 'preferred': True, 'dropins': 1, 'unified_manifest': True})
+            changed = {**files, fleetctl.UNIFIED_PREFIX + 'clash.yaml': yaml + b'\n'}
+            with self.assertRaises(ValueError):
+                fleetctl._backup_coverage(changed)
+            del files['remote/srv/argosbx/geo-rules/' + name]
+            with self.assertRaisesRegex(ValueError, '规则资产'):
+                fleetctl._backup_coverage(files)
+            slot = regions / 'epochs' / str(now // seven.SLOT_SECONDS)
+            slot.unlink()
+            slot.symlink_to('../../out-of-bounds')
+            with self.assertRaisesRegex(ValueError, 'generation'):
+                fleetctl._collect_backup(root, now)
+
+    def test_integrity_and_legacy_classification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key = root / 'key'
+            key.write_bytes(b'safe-fixture-key')
+            key.chmod(0o600)
+            files = {'remote/var/lib/sub-store/sub-store.json': b'{"subs":[]}',
+                     'remote/etc/caddy-sub/Caddyfile': b':8443 {}', 'local/servers.json': b'{"coordinator":"us"}'}
+
+            def write():
+                plain = root / 'contents.tar.gz'
+                encrypted = root / 'backup.enc'
+                with tarfile.open(plain, mode='w:gz') as tar:
+                    for name, body in files.items():
+                        header = tarfile.TarInfo(name)
+                        header.size = len(body)
+                        tar.addfile(header, io.BytesIO(body))
+                subprocess.run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-salt',
+                                '-in', str(plain), '-out', str(encrypted), '-pass', 'file:' + str(key)], check=True)
+                return encrypted
+
+            legacy = fleetctl.verify_backup(write(), key)
+            self.assertFalse(legacy['verified'])
+            self.assertEqual(legacy['format'], 'legacy')
+            files['remote/manifest.json'] = b'{"schema":2}'
+            with self.assertRaisesRegex(ValueError, '完整性清单'):
+                fleetctl.verify_backup(write(), key)
+            files[fleetctl.BACKUP_INTEGRITY] = json.dumps(fleetctl._backup_integrity(files, key, os.urandom(16))).encode()
+            files['remote/etc/caddy-sub/Caddyfile'] += b'\ntruncated'
+            with self.assertRaisesRegex(ValueError, '完整性'):
+                fleetctl.verify_backup(write(), key)
+
+    def test_backup_rejects_duplicate_escaping_and_link_members(self):
+        for name, kind in (('remote/etc/../secret', tarfile.REGTYPE),
+                           ('remote/file', tarfile.SYMTYPE), ('remote/existing', tarfile.REGTYPE)):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+                tar.addfile(tarfile.TarInfo('remote/existing'))
+                bad = tarfile.TarInfo(name)
+                bad.type = kind
+                tar.addfile(bad)
+            with self.subTest(name=name), tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r:gz') as tar:
+                with self.assertRaises(ValueError):
+                    fleetctl._read_backup(tar)
+
     def test_encrypted_backup_and_verify_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -81,7 +188,10 @@ class BackupTests(unittest.TestCase):
                     patch.object(fleetctl.subprocess, 'check_output', return_value=remote_gz):
                 out = fleetctl.create_backup({'coordinator': 'us'}, str(inv), backup_file=str(backup_path))
                 self.assertTrue(out['verified'])
-                self.assertEqual(out['members'], 3)
+                self.assertEqual(out['members'], 4)
+                self.assertTrue(out['integrity_verified'])
+                self.assertEqual(out['format'], 'v2')
+                self.assertEqual(out['coverage']['seven'], 0)
                 self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
                 key = Path(out['passphrase_file'])
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)

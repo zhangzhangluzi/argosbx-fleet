@@ -285,7 +285,160 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual([row['reason'] for row in events if row['event'] == 'seven-region-snapshot-withheld'],
                              ['format-mismatch', 'format-mismatch', 'comparison-incomplete'])
             self.assertEqual([row['snapshot_variants'] for row in events if row['event'] == 'seven-region-healthy'],
-                             [0, 6, 0, 0, 6])
+                             [6, 6])
+            partial = [row for row in events if row['event'] == 'seven-region-partial']
+            self.assertEqual([row['snapshot_variants'] for row in partial], [0, 0, 0])
+            obs = [row for row in events if row['event'] == 'seven-region-observation']
+            self.assertEqual([row['previous_retained'] for row in obs], [False, False, True, True, False])
+            self.assertEqual([row['published_batch'] for row in obs],
+                             [None, obs[1]['batch'], obs[1]['batch'], obs[1]['batch'], obs[4]['batch']])
+
+    def test_region_partition_covers_every_node_once_in_all_formats(self):
+        for variant in b.seven_lkg.VARIANTS:
+            with self.subTest(variant=variant):
+                bodies = matrix(3)
+                if variant in ('raw', 'shadowrocket'):
+                    bodies[variant] += b'\nvless://private-id@extra.invalid:443#secret-label'
+                elif variant == 'shadowrocket-config':
+                    bodies[variant] = bodies[variant].replace(b'TW-sample', b'TW-sample, HK-sample')
+                else:
+                    doc = yaml.safe_load(bodies[variant])
+                    doc['proxies'].append({**doc['proxies'][0], 'name': 'secret-label'})
+                    bodies[variant] = yaml.safe_dump(doc).encode()
+                _, nodes, groups = b.profile(bodies['clash'])
+                with self.assertRaisesRegex(b.RefreshError, 'partition') as detected:
+                    b.compare_formats(nodes, groups, bodies)
+                self.assertNotIn('secret-label', str(detected.exception.details))
+                if variant != 'clash':
+                    with self.assertRaisesRegex(b.RefreshError, 'partition'):
+                        b.variant_counts(bodies[variant], variant)
+
+        bodies = matrix(3)
+        _, nodes, groups = b.profile(bodies['clash'])
+        groups[b.REGIONS[1]]['proxies'].append(groups[b.REGIONS[0]]['proxies'][0])
+        with self.assertRaisesRegex(b.RefreshError, 'partition') as mismatch:
+            b.compare_formats(nodes, groups, bodies)
+        self.assertEqual(mismatch.exception.details['overlap'], 1)
+
+    def test_same_batch_compares_normalized_output_at_both_hops_and_all_rotated_formats(self):
+        bodies = matrix(3)
+        config = {'observer': 'us', 'url': 'https://fixture.invalid/s/test'}
+        database = {'tokens': [{'name': 'external-seven-shadowrocket-config', 'type': 'file',
+                                'token': 'private-policy-token'}]}
+
+        def probe(url, path, observer, batch, agent, validate, **options):
+            self.assertEqual(options['timeout'], 5)
+            variant = 'clash' if 'target=ClashMeta' in url else rotated
+            body = bodies[variant]
+            if path == 'public' and stale:
+                body = body.replace(b'node.invalid', b'other.invalid').replace(b'MATCH,DIRECT', b'MATCH,REJECT')
+                body = body.replace(b'FINAL,', b'DOMAIN,extra.invalid,DIRECT\nFINAL,')
+            if variant.startswith('stash') or variant == 'clash':
+                body += b'\n# equivalent YAML\n'
+            digest, count = validate(body)
+            return {'path': path, 'passed': True, 'servable': True, 'stage': 'static_primary',
+                    'profile_sha256': digest, 'nodes': count}, None
+
+        with (patch.object(b, 'read_config', return_value=config),
+              patch.object(b, 'probe_profile', side_effect=probe), patch.object(b, 'log') as log):
+            for hour, rotated in enumerate(k for k in b.seven_lkg.VARIANTS if k != 'clash'):
+                for stale in (False, True):
+                    with self.subTest(variant=rotated, stale=stale), patch.object(b.time, 'time', return_value=hour * 3600):
+                        result = b.observe_paths('fixture', 'private-token', 'batch', {'passed': True},
+                                                 database=database, bodies=bodies, published=True)
+                        self.assertTrue(result['caddy-origin']['current_delivery'])
+                        for path in ('public', 'public/' + rotated):
+                            self.assertTrue(result[path]['passed'])
+                            self.assertEqual(result[path]['current_delivery'], not stale)
+                            self.assertEqual(result[path]['matches_rendered'], not stale)
+            self.assertNotIn('private-', repr(log.call_args_list))
+
+    def test_previous_snapshot_is_servable_but_does_not_count_as_current_delivery(self):
+        body = matrix(3)['clash']
+        expected = b.checked_variant(body, 'clash', {})[0]
+
+        def probe(url, path, observer, batch, agent, validate, **kwargs):
+            if stage != 'first_byte':
+                validate(body)
+            return {'stage': stage, 'passed': stage in ('static_primary', 'complete'),
+                    'servable': stage != 'first_byte'}, None
+
+        with patch.object(b, 'probe_profile', side_effect=probe):
+            for stage, published in (('static_primary', False), ('static_fallback', False),
+                                     ('complete', True), ('first_byte', True)):
+                with self.subTest(stage=stage):
+                    result = b.delivery_probe('fixture', 'public', 'batch', 'test', 'clash', expected, published)
+                    self.assertFalse(result['current_delivery'])
+                    self.assertEqual(result['servable'], stage != 'first_byte')
+                    self.assertIs(result['matches_rendered'], None if stage == 'first_byte' else True)
+
+    def test_missing_rotated_policy_authorization_preserves_primary_measurements(self):
+        config = {'observer': 'us', 'url': 'https://fixture.invalid/s/test'}
+
+        def probe(url, path, batch, *args):
+            return {'path': path, 'passed': True, 'servable': True, 'stage': 'static_primary',
+                    'current_delivery': True, 'matches_rendered': True}
+
+        with (patch.object(b, 'read_config', return_value=config), patch.object(b.time, 'time', return_value=10800),
+              patch.object(b, 'delivery_probe', side_effect=probe), patch.object(b, 'log') as log):
+            result = b.observe_paths('fixture', 'private-token', 'batch', {'passed': True}, database={},
+                                     bodies=matrix(3), published=True)
+        self.assertTrue(result['caddy-origin']['current_delivery'])
+        self.assertTrue(result['public']['current_delivery'])
+        self.assertEqual(result['public/shadowrocket-config']['stage'], 'setup')
+        self.assertFalse(result['public/shadowrocket-config']['current_delivery'])
+        self.assertNotIn('private-token', repr(log.call_args_list))
+
+    def test_unassigned_entries_withhold_publication_without_trashing_last_good_generation(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:
+            root = Path(folder)
+            state, history, cache = root / 'substore.json', root / 'last.json', root / 'cache'
+            state.write_text(json.dumps({'tokens': [
+                {'name': 'external-seven', 'type': 'col', 'token': 'collection-fixture-value'},
+                {'name': 'external-seven-shadowrocket-config', 'type': 'file', 'token': 'policy-fixture-value'},
+            ]}))
+            bodies = matrix(3)
+
+            def fetch(_token, *, target='ClashMeta', agent='', base=b.BASE, headers_out=None):
+                variant = next(name for name, (path, _, mode, ua) in b.seven_lkg.VARIANTS.items()
+                               if mode == target and base == b.ORIGIN + path and (target != 'Stash' or agent == ua))
+                return bodies[variant]
+
+            owner = (root.stat().st_uid, root.stat().st_gid)
+            with patch.object(b, 'fetch', side_effect=fetch):
+                b.refresh(state, history, cache=cache, owner=owner)
+                original = {p.name: p.readlink() for p in (cache / 'epochs').iterdir()}
+                bodies['raw'] += b'\nvless://private-id@extra.invalid:443#secret-label'
+                b.refresh(state, history, cache=cache, owner=owner)
+                self.assertEqual({p.name: p.readlink() for p in (cache / 'epochs').iterdir()}, original)
+                self.assertFalse((cache / 'degraded').exists())
+            saved = json.loads(history.with_suffix('.p1.json').read_text())
+            self.assertTrue(saved['previous_retained'])
+            self.assertFalse(saved['published'])
+            self.assertIn('invalid-uri-partition', messages.getvalue())
+            self.assertNotIn('secret-label', messages.getvalue())
+
+    def test_failed_public_probe_does_not_claim_healthy_or_cancel_valid_publication(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:
+            root = Path(folder)
+            state, history, cache = root / 'substore.json', root / 'last.json', root / 'cache'
+            token = 'fixture-collection-token'
+            state.write_text(json.dumps({'tokens': [{'name': 'external-seven', 'type': 'col', 'token': token}]}))
+            bodies = matrix(3)
+            tokens = {b.seven_lkg.COLLECTION: token, b.seven_lkg.POLICY: 'fixture-policy-token'}
+            delivery = {'caddy-origin': {'current_delivery': True}, 'public': {'current_delivery': False}}
+            with (patch.object(b, 'fetch', return_value=bodies['clash']),
+                  patch.object(b, 'capture_variants', return_value=(bodies, tokens),
+                               side_effect=capture_metadata_fixture),
+                  patch.object(b, 'observe_paths', return_value=delivery)):
+                b.refresh(state, history, cache=cache, owner=(root.stat().st_uid, root.stat().st_gid),
+                          probe_config='fixture')
+            saved = json.loads(history.with_suffix('.p1.json').read_text())
+            self.assertTrue(saved['published'])
+            self.assertTrue(saved['renderer_complete'])
+            self.assertEqual(saved['delivery'], delivery)
+            self.assertIn('seven-region-partial', messages.getvalue())
+            self.assertNotIn('seven-region-healthy', messages.getvalue())
 
     def test_format_comparison_requires_every_region_and_diff_field(self):
         bodies = matrix()

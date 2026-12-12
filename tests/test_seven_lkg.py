@@ -3,9 +3,13 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import country_routes
+import seven_fallback
 import seven_lkg as lkg
 
 
@@ -17,6 +21,96 @@ NOW = 1_790_123_456
 
 
 class SevenLkgTests(unittest.TestCase):
+    def test_every_partial_stage_and_exchange_failure_leave_all_live_slots_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'cache'
+            owner = (os.getuid(), os.getgid())
+            lkg.publish(root, PAYLOADS, TOKENS, owner, NOW)
+            epochs = root / 'epochs'
+            before = {p.name: p.readlink() for p in epochs.iterdir()}
+            generation = next(root.glob('gen-*'))
+            (generation / lkg.MANIFEST).unlink()  # old layout
+            self.assertEqual(lkg.published_clash(root), PAYLOADS['clash'])
+            symlink = Path.symlink_to
+            started = NOW + 1800
+            replacement = {k: body + b'-new' for k, body in PAYLOADS.items()}
+            for blocked in lkg.slots(started):
+                def fail(link, *args, **kwargs):
+                    if link.name == str(blocked):
+                        raise OSError('synthetic interrupted slot')
+                    symlink(link, *args, **kwargs)
+                with (self.subTest(slot=blocked), patch.object(Path, 'symlink_to', fail),
+                      self.assertRaisesRegex(OSError, 'interrupted slot')):
+                    lkg.publish(root, replacement, TOKENS, owner, started)
+                self.assertEqual({p.name: p.readlink() for p in epochs.iterdir()}, before)
+                self.assertEqual(list(root.glob('gen-*')), [generation])
+            with patch.object(lkg, '_switch', side_effect=OSError), self.assertRaises(OSError):
+                lkg.publish(root, replacement, TOKENS, owner, started)
+            self.assertEqual({p.name: p.readlink() for p in epochs.iterdir()}, before)
+            self.assertFalse(list(root.glob('.epochs-*')))
+            lkg.publish(root, replacement, TOKENS, owner, started, batch='a' * 32)
+            self.assertFalse(epochs.is_symlink())
+            self.assertEqual({p.name for p in epochs.iterdir()}, set(map(str, lkg.slots(started))))
+            self.assertEqual(len({p.readlink() for p in epochs.iterdir()}), 1)
+            for slot in lkg.slots(started):
+                current = epochs / str(slot)
+                self.assertRegex(str(current.readlink()), r'^\.\./gen-[a-z0-9_-]+$')
+                self.assertNotEqual(current.resolve(), generation.resolve())
+                self.assertEqual((current / 'collection' / COL_TOKEN / 'clash.yaml').read_bytes(), replacement['clash'])
+            self.assertEqual(lkg.snapshot_status(root, started)['batch'], 'a' * 32)
+            self.assertTrue(generation.is_dir())
+            self.assertFalse(lkg.snapshot_status(root, started + lkg.MAX_AGE)['available'])
+
+    def test_post_commit_interruption_never_deletes_a_live_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'cache'
+            owner = (os.getuid(), os.getgid())
+            lkg.publish(root, PAYLOADS, TOKENS, owner, NOW)
+            switch = lkg._switch
+
+            def interrupted(*args):
+                switch(*args)
+                raise KeyboardInterrupt
+
+            replacement = {k: body + b'-new' for k, body in PAYLOADS.items()}
+            with patch.object(lkg, '_switch', interrupted), self.assertRaises(KeyboardInterrupt):
+                lkg.publish(root, replacement, TOKENS, owner, NOW + 1800)
+            self.assertEqual(lkg.published_clash(root), replacement['clash'])
+            for slot in (root / 'epochs').iterdir():
+                self.assertTrue(slot.is_dir())
+            with patch.object(lkg.shutil, 'rmtree', side_effect=OSError):
+                self.assertEqual(lkg.publish(root, PAYLOADS, TOKENS, owner, NOW + 3600), 'OSError')
+            self.assertEqual(lkg.published_clash(root), PAYLOADS['clash'])
+
+    def test_existing_gateway_observes_atomic_swap_expiry_and_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'cache'
+            database = Path(tmp) / 'state.json'
+            owner = (os.getuid(), os.getgid())
+            now = int(time.time())
+            headers = {key: {} for key in lkg.VARIANTS}
+            state = {'collections': [{'name': 'external-seven'}],
+                     'tokens': [{'name': 'external-seven', 'type': 'col', 'token': COL_TOKEN}]}
+            database.write_text(json.dumps(state))
+            uri = urlsplit(lkg.COLLECTION + '?token=' + COL_TOKEN)
+
+            def read(primary=True):
+                return seven_fallback.response(root, database, uri, 'collection', 'clash.yaml', primary=primary)
+
+            lkg.publish(root, PAYLOADS, TOKENS, owner, now, headers=headers)
+            self.assertEqual(read(), (200, PAYLOADS['clash']))
+            replacement = {**PAYLOADS, 'clash': b'fixture-replacement'}
+            lkg.publish(root, replacement, TOKENS, owner, now, headers=headers)
+            self.assertEqual(read(), (200, replacement['clash']))
+            with patch.object(time, 'time', return_value=now + 46 * 60):
+                self.assertEqual(read(), (503, b''))
+                self.assertEqual(read(False), (200, replacement['clash']))
+            with patch.object(time, 'time', return_value=now + lkg.MAX_AGE):
+                self.assertEqual(read(False), (503, b''))
+            database.write_text(json.dumps({**state, 'tokens': []}))
+            self.assertEqual(read(), (404, b''))
+            self.assertEqual(read(False), (404, b''))
+
     def test_complete_safe_headers_are_published_with_their_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'cache'

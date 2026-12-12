@@ -79,6 +79,8 @@ def validate(data):
             if s['domains']['cf'] in domains: raise ValueError('CF 域名重复')
             domains.add(s['domains']['cf'])
         validate_ssh(s['ssh'])
+        if 'inspection_jump_server' in s['ssh']:
+            raise ValueError('备用巡检跳板仅支持外部主机')
         check(s['subscription']['name'], r'[a-zA-Z0-9_-]{1,64}', 'subscription.name')
         url(s['subscription']['url'], 'subscription.url')
         if 'cache_key' in s['subscription']:
@@ -159,13 +161,18 @@ def validate(data):
                     raise ValueError('接管主机的入站缺少证书引用')
             ssh = host['ssh']
             required = {'host','port','user','identity_file','known_hosts'}
-            if not isinstance(ssh, dict) or not required <= ssh.keys() or ssh.keys() - required - {'jump_server'}:
+            optional = {'jump_server', 'inspection_jump_server'}
+            if not isinstance(ssh, dict) or not required <= ssh.keys() or ssh.keys() - required - optional:
                 raise ValueError('外部主机的 SSH 字段无效')
             validate_ssh(ssh)
             if not ssh['identity_file'] or not isinstance(ssh['host'], str):
                 raise ValueError('外部主机需要专用 SSH 身份文件及 IP 地址')
             if 'jump_server' in ssh and (not isinstance(ssh['jump_server'], str) or ssh['jump_server'] not in active_ids):
                 raise ValueError('外部主机 SSH 跳板必须是已启用的原生服务器')
+            if 'inspection_jump_server' in ssh:
+                fallback = ssh['inspection_jump_server']
+                if not isinstance(fallback, str) or fallback not in active_ids or fallback == ssh.get('jump_server'):
+                    raise ValueError('备用巡检跳板必须是另一台已启用的原生服务器')
     if 'external_aggregate' in data['subscription']:
         from unified_external import validate as validate_external
         external=validate_external(data['subscription']['external_aggregate'])

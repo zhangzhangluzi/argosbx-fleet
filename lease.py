@@ -1,5 +1,5 @@
 """Cross-workstation publisher exclusion using the coordinator's native flock."""
-import contextlib,contextvars,re,select,shlex,subprocess
+import contextlib,contextvars,copy,re,select,shlex,subprocess
 from fleet import ssh_args
 
 _active=contextvars.ContextVar('argosbx_publisher_lease',default=None)
@@ -16,10 +16,20 @@ def ensure_owned():
     if proc is not None and proc.poll() is not None:
         raise RuntimeError('发布协调锁连接已中断；停止写入，保留事务日志以待恢复')
 
-def ssh_candidates(config,ident):
-    """Prefer direct SSH; an optional jump still verifies both host identities."""
+def ssh_candidates(config,ident,*,inspection=False):
+    """Keep the configured route first. Only external inspections may switch their jump."""
     direct=ssh_args(ident,config)
     yield direct
+    hosts = config.get('external_hosts', {})
+    if ident in hosts:
+        host = hosts[ident]
+        jump = host['ssh'].get('inspection_jump_server')
+        if inspection and jump:
+            # Preserve Inventory.workspace, both host pins, and the target identity.
+            alternate = copy.copy(config)
+            alternate['external_hosts'] = {**hosts, ident: {**host, 'ssh': {**host['ssh'], 'jump_server': jump}}}
+            yield ssh_args(ident, alternate)
+        return
     jump=(config.get('subscription',{}).get('backend_relay') or {}).get('jump_server')
     if jump and ident==config.get('coordinator') and jump!=ident:
         via=ssh_args(jump,config);via[2]='none'

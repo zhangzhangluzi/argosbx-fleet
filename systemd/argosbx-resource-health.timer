@@ -1,0 +1,10 @@
+[Unit]
+Description=Record local resource pressure every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

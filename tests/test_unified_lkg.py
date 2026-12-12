@@ -1,9 +1,10 @@
 import json
+import hashlib
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 import time
 import unified_lkg as u
 
@@ -100,3 +101,84 @@ class Generations(unittest.TestCase):
             u.check_failed_unit(self.work/'missing')
         self.assertEqual(json.loads(log.call_args.args[0]),
                          {'event': 'unified-fallback-expiry', 'level': 'warning', 'available': False})
+
+    def test_readback_requires_the_files_at_the_actual_slot(self):
+        active = self.dst / 'active'
+        member = active / 'payload' / 'clash.yaml'
+        member.unlink()
+        self.assertFalse(u.status(self.dst)['available'])
+        self.assertEqual(u.load(self.dst)[1], self.files)
+        member.symlink_to('../clash.yaml')
+        self.assertFalse(u.status(self.dst)['available'])
+        member.unlink()
+        os.link(active / 'clash.yaml', member)
+        self.assertTrue(u.status(self.dst)['available'])
+
+    def test_dynamic_receipt_is_current_private_and_does_not_follow_symlinks(self):
+        unit = (Path(u.__file__).parent / 'systemd/argosbx-subscription-health.service').read_text()
+        self.assertIn('ExecStartPre=+/usr/bin/python3 -B /opt/argosbx-fleet/current/unified_lkg.py '
+                      '--observe-public /var/lib/argosbx-subscription-health', unit.splitlines())
+        receipt = self.work / u.RECEIPT
+        unrelated = self.work / 'other'
+        unrelated.write_text('keep')
+        receipt.symlink_to(unrelated)
+        with patch.dict(os.environ, INVOCATION_ID='one'):
+            self.assertFalse(u.published(self.work, 'a'*32))
+            u.observe_public(self.work, self.dst)
+            self.assertTrue(u.published(self.work, 'a'*32))
+            self.assertFalse(u.published(self.work, 'b'*32))
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn('clash.yaml', receipt.read_text())
+            self.assertEqual(unrelated.read_text(), 'keep')
+            self.assertFalse(receipt.is_symlink())
+            os.environ['INVOCATION_ID'] = 'two'
+            self.assertFalse(u.published(self.work, 'a'*32))
+            with patch('time.time', return_value=self.now + u.MAX_AGE):
+                u.observe_public(self.work, self.dst)
+                self.assertFalse(u.published(self.work, 'a'*32))
+
+    def test_real_path_uses_subscription_service_identity_and_checks_all_eight(self):
+        slot = self.dst / 'active' / str(self.now // u.SLOT)
+        data = {'files': {n: hashlib.sha256(n.encode()).hexdigest() for n in u.PUBLIC_FILES}}
+        with patch.object(u.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            self.assertTrue(u._caddy_verified(slot, data))
+            self.assertEqual(run.call_args.kwargs['user'], 'caddy-sub')
+            self.assertEqual(run.call_args.kwargs['group'], 'caddy-sub')
+            self.assertEqual(len(run.call_args.kwargs['input'].splitlines()), 8)
+            self.assertIn(str(slot / 'clash.yaml').encode(), run.call_args.kwargs['input'])
+            run.return_value.returncode = 1
+            self.assertFalse(u._caddy_verified(slot, data))
+            run.reset_mock()
+            data['files'].pop('shadowrocket-us.txt')
+            self.assertFalse(u._caddy_verified(slot, data))
+            run.assert_not_called()
+
+    def test_publication_ack_requires_readable_candidate_and_active_slot(self):
+        data = {name: name.encode() for name in u.PUBLIC_FILES}
+        old = (self.dst / 'active').readlink()
+        with patch.object(u, 'PUBLIC', self.dst), patch.dict(os.environ, INVOCATION_ID='new'), \
+                patch('os.chown'), patch('os.fchown'), patch.object(u, 'warn_expiry'), \
+                patch.object(u.grp, 'getgrnam', return_value=Mock(gr_gid=1)), \
+                patch.object(u, '_caddy_verified', return_value=False) as verify:
+            u.stage(self.src, data, 'b'*32, self.now)
+            with self.assertRaisesRegex(ValueError, 'not readable'):
+                u.sync(self.src, self.dst)
+            self.assertEqual((self.dst / 'active').readlink(), old)
+            self.assertFalse(u.published(self.work, 'b'*32))
+            verify.side_effect = [True, False]
+            with self.assertRaisesRegex(ValueError, 'readback failed'):
+                u.sync(self.src, self.dst)
+            self.assertFalse(u.published(self.work, 'b'*32))
+            verify.side_effect = None
+            verify.return_value = True
+            u.stage(self.src, data, 'c'*32, self.now)
+            self.assertTrue(u.sync(self.src, self.dst)['published'])
+            self.assertTrue(u.published(self.work, 'c'*32))
+            self.assertEqual(json.loads((self.work/u.RECEIPT).read_text())['files'], 8)
+            os.environ['INVOCATION_ID'] = 'another'
+            self.assertEqual(u.sync(self.src, self.dst)['synced'], 0)
+            self.assertFalse(u.published(self.work, 'c'*32))
+            os.environ['INVOCATION_ID'] = ''
+            u.stage(self.src, data, 'd'*32, self.now)
+            self.assertEqual(u.sync(self.src, self.dst)['synced'], 0)
+            self.assertEqual(u.load(self.dst)[0]['batch'], 'c'*32)

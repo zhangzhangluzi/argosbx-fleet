@@ -8,6 +8,7 @@ import time
 from urllib.parse import urlsplit
 
 from geo_rules import resolve_node
+from seven_consistency import host
 from seven_lkg import directory
 from storage import atomic
 
@@ -62,28 +63,35 @@ def fetch_rows(url, *, node=None):
     return json.loads(result.stdout)
 
 
-def publish_rows(rows, snapshot=SNAPSHOT, *, owner=None, node=None, now=None):
+def publish_rows(rows, snapshot=SNAPSHOT, *, owner=None, node=None, now=None, endpoints_out=None):
     if not isinstance(rows, list):
         raise ValueError('preferred source must return a list')
     script = render_operator(snapshot) + '\nconst fs = require("node:fs");\n' + (
         'const rows = JSON.parse(fs.readFileSync(0, "utf8"));\n'
-        'process.stdout.write(String(bestcfPreferredEntries(rows).length));\n'
+        'process.stdout.write(JSON.stringify(bestcfPreferredEntries(rows).map(({address, port}) => [address, port])));\n'
     )
     raw = json.dumps(rows, ensure_ascii=False, separators=(',', ':')).encode()
     if len(raw) > MAX_BODY:
         raise ValueError('preferred source response too large')
     result = subprocess.run([resolve_node(node), '-e', script], input=raw, capture_output=True, timeout=10)
-    if result.returncode != 0 or not result.stdout.isdigit() or int(result.stdout) == 0:
+    endpoints = json.loads(result.stdout) if not result.returncode else None
+    if not endpoints:
         raise ValueError('preferred source has no valid entries')
+    selected = [(host(address), port) for address, port in endpoints]
     checked_at = int(time.time()) if now is None else now
     owner = owner if owner is not None else (0, grp.getgrnam('substore').gr_gid)
     snapshot = Path(snapshot)
     directory(snapshot.parent, owner)
     atomic(snapshot, json.dumps({'schema': 1, 'checked_at': checked_at, 'rows': rows},
                                ensure_ascii=False, separators=(',', ':')) + '\n', 0o640, owner=owner)
-    return {'nodes': int(result.stdout), 'checked_at': checked_at}
+    if endpoints_out is not None:
+        endpoints_out.extend(selected)
+    return {'nodes': len(selected), 'checked_at': checked_at}
 
 
 def refresh(config=CONFIG, snapshot=SNAPSHOT):
     url = json.loads(Path(config).read_text())['url']
-    return publish_rows(fetch_rows(url), snapshot)
+    endpoints = []
+    result = publish_rows(fetch_rows(url), snapshot, endpoints_out=endpoints)
+    # In-memory only. The refresh log receives counts and time, never the addresses.
+    return {**result, 'endpoints': endpoints}

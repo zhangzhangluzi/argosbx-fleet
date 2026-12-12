@@ -14,8 +14,9 @@ import uuid
 
 import yaml
 
+import stash_refresh
 from servers import check_profile
-from seven_consistency import host, yaml_endpoint
+from seven_consistency import host, vless_id, yaml_endpoint
 from seven_lkg import FALLBACK_SOURCE as SEVEN_FALLBACK_SOURCE, PRIMARY_SOURCE as SEVEN_PRIMARY_SOURCE
 from storage import lock, save
 
@@ -138,7 +139,7 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
         timings = dict(zip(TIMINGS, map(float, times), strict=True))
         result.update(curl_exit=probe.returncode, http_status=int(status),
                       elapsed_ms={k: round(v*1000, 2) for k,v in timings.items()}, bytes=len(body))
-        if path == 'public':
+        if path in ('public', 'original-download'):
             if (colo := CF_RAY_COLO.fullmatch(ray)):
                 result['cf_colo'] = colo[1].upper()
             if (cache_status := cache_status.upper()) in CF_CACHE_STATES:
@@ -240,6 +241,17 @@ def substore_variant_url(base_clash_url, variant):
     return f'{prefix}/download/collection/{variant}?target=URI'
 
 
+def _base64_text(value):
+    return base64.b64decode(value + '=' * (-len(value) % 4), altchars=b'-_', validate=True).decode()
+
+
+def _vmess_record(line):
+    record = json.loads(_base64_text(line.split('://', 1)[1].split('#', 1)[0]))
+    if not isinstance(record, dict):
+        raise ValueError('invalid VMess record')
+    return record
+
+
 def decode_uri_lines(body):
     if not 0 < len(body) <= MAX_BODY:
         raise ValueError('invalid subscription body size')
@@ -259,13 +271,70 @@ def decode_uri_lines(body):
         if '#' in line:
             name = urllib.parse.unquote(line.split('#', 1)[1].strip())
         elif line.lower().startswith('vmess://'):
-            raw_b64 = line[8:] + '=' * (-len(line[8:]) % 4)
             try:
-                name = str(json.loads(base64.b64decode(raw_b64)).get('ps', ''))
-            except Exception:
+                name = str(_vmess_record(line).get('ps', ''))
+            except ValueError:
                 name = ''
         names.append(name)
     return lines, names
+
+
+def _identity(kind, server, port, credential):
+    # Compare fields preserved by every client. Protocol-specific transport
+    # details may legitimately be rendered differently by Sub-Store.
+    if (not isinstance(server, str) or not host(server) or re.search(r'[\s/@?#\\]', server)
+            or not re.fullmatch(r'[0-9]{1,5}', str(port)) or not 1 <= int(port) <= 65535
+            or not isinstance(credential, str) or not credential.strip()):
+        raise ValueError('missing or invalid subscription endpoint')
+    if kind in ('vless', 'vmess'):
+        credential = vless_id(credential)
+    return ('hysteria2' if kind == 'hy2' else kind, host(server), int(port), credential)
+
+
+def uri_identity(line):
+    try:
+        parsed = urlsplit(line)
+        kind = parsed.scheme
+        if kind == 'vmess' and '@' not in parsed.netloc:
+            record = _vmess_record(line)
+            return _identity(kind, record['add'], record['port'], record['id'])
+        if kind == 'ss' and '@' not in parsed.netloc:
+            # Legacy whole-URI base64, as well as SIP002 userinfo below.
+            parsed = urlsplit('ss://' + _base64_text((parsed.netloc + parsed.path).rstrip('/')))
+        user = urllib.parse.unquote(parsed.username or '', errors='strict')
+        if kind == 'ss':
+            if parsed.password is None:
+                _, _, secret = _base64_text(user).partition(':')
+            else:
+                secret = urllib.parse.unquote(parsed.password, errors='strict')
+        elif kind == 'tuic' and parsed.password is not None:
+            secret = (vless_id(user), urllib.parse.unquote(parsed.password, errors='strict'))
+            if not all(secret):
+                raise ValueError('missing TUIC credentials')
+            secret = json.dumps(secret)
+        elif parsed.password is not None:
+            raise ValueError('unexpected userinfo')
+        else:
+            secret = user
+        return _identity(kind, parsed.hostname, parsed.port, secret)
+    except (KeyError, ValueError, TypeError):
+        raise ValueError('invalid unified URI endpoint') from None
+
+
+def yaml_identity(node):
+    kind = node['type']
+    if kind in ('vless', 'vmess'):
+        secret = node.get('uuid')
+    elif kind == 'tuic' and node.get('uuid') and node.get('password'):
+        secret = json.dumps((vless_id(node['uuid']), node['password']))
+    elif kind in ('hysteria2', 'hy2', 'hysteria'):
+        fields = {node[key] for key in ('auth', 'password', 'auth-str') if node.get(key)}
+        if len(fields) != 1:
+            raise ValueError('missing or conflicting Hysteria identity')
+        secret = fields.pop()
+    else:
+        secret = node.get('password') or node.get('token')
+    return _identity(kind, node['server'], node['port'], secret)
 
 
 def legacy_stash_supported(node):
@@ -274,7 +343,10 @@ def legacy_stash_supported(node):
             and (node.get('type') != 'vless' or not node.get('encryption') or node['encryption'] == 'none'))
 
 
-def checked_variant(body, variant, minimum_by_prefix, *, country_prefixes=None):
+def checked_variant(body, variant, minimum_by_prefix, *, country_prefixes=None, stash_update_url=None):
+    if stash_update_url is not None and variant in ('stash', 'stash-modern', 'stash-legacy'):
+        # This directive is a YAML comment. The normalized profile hash omits it.
+        stash_refresh.check(body.decode(), stash_update_url)
     if variant in ('clash', 'stash', 'stash-modern'):
         profile, count = checked_profile(body, minimum_by_prefix)
         if not profile.get('rule-providers'):
@@ -294,6 +366,9 @@ def checked_variant(body, variant, minimum_by_prefix, *, country_prefixes=None):
         lines, names = decode_uri_lines(body)
         if not all(names) or len(names) != len(set(names)):
             raise ValueError('missing or duplicate URI node name')
+        if country_prefixes is not None:
+            for line in lines:
+                uri_identity(line)
         minima = minimum_by_prefix
         if match:
             code = match.group(1)
@@ -330,10 +405,14 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
               variant_url(override_url, variant) if override_url else
               (substore_variant_url(config['substore_url'], variant)
                if path == 'sub-store' else variant_url(config['url'], variant)))
+    update_url = None
+    if variant in ('stash', 'stash-modern', 'stash-legacy'):
+        update_url = stash_refresh.update_url('stash', config['url'])
     result, body = probe_profile(
         target, path, config['observer'], batch, ua,
         lambda data: checked_variant(data, variant, config['minimum_by_prefix'],
-                                     country_prefixes=config.get('country_prefixes')), timeout=timeout,
+                                     country_prefixes=config.get('country_prefixes'),
+                                     stash_update_url=update_url), timeout=timeout,
     )
     result['variant'] = variant
     if capture is not None and body is not None:
@@ -341,18 +420,57 @@ def measure_variant(config, path, batch=None, *, variant='clash', timeout=12, ca
     return result
 
 
-def _policy_groups(body):
-    section = body.decode().split('[Proxy Group]', 1)[1].split('\n[', 1)[0]
+def _policy_groups(body, nodes):
+    sections = {}
+    section = None
+    for line in body.decode().splitlines():
+        line = line.strip()
+        if not line or line.startswith(('#', ';', '//')):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            if line in sections:
+                raise ValueError('duplicate policy section')
+            section = sections[line] = []
+        elif section is not None:
+            section.append(line)
+    if not {'[General]', '[Proxy Group]', '[Rule]'} <= sections.keys():
+        raise ValueError('missing policy section')
     groups = {}
-    for line in section.splitlines():
+    builtins = {'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'}
+    for line in sections['[Proxy Group]']:
         key, sep, members = line.partition('=')
         key = key.strip()
-        if not sep or not key.startswith('地区-'):
-            continue
-        if key in groups:
-            raise ValueError('duplicate policy group')
-        groups[key] = [v.strip() for v in members.split(',')[1:] if '=' not in v]
-    return groups
+        if not sep or not key or key in groups or key in nodes or key in builtins:
+            raise ValueError('invalid policy group')
+        kind, *parts = [v.strip() for v in members.split(',')]
+        choices = [v for v in parts if '=' not in v]
+        if kind not in ('select', 'url-test', 'fallback', 'load-balance') or not choices or not all(choices):
+            raise ValueError('invalid policy members')
+        groups[key] = choices
+    allowed = nodes | groups.keys() | builtins
+    if any(member not in allowed for members in groups.values() for member in members):
+        raise ValueError('unknown policy member')
+    pending = {key: set(choices) & groups.keys() for key, choices in groups.items()}
+    while pending:
+        ready = [k for k, refs in pending.items() if not refs & pending.keys()]
+        if not ready:
+            raise ValueError('cycle in policy groups')
+        for key in ready:
+            del pending[key]
+    rules = []
+    for line in sections['[Rule]']:
+        fields = [v.strip() for v in line.split(',')]
+        if fields[-1] == 'no-resolve':
+            fields.pop()
+        if len(fields) < 2 or fields[-1] not in allowed:
+            raise ValueError('unknown policy rule target')
+        rules.append(fields)
+    if (not rules or rules[-1][0] != 'FINAL' or len(rules[-1]) != 2
+            or sum(rule[0] == 'FINAL' for rule in rules) != 1
+            or not any(rule[0] == 'DOMAIN-SET' and len(rule) == 3 for rule in rules)
+            or ['GEOIP', 'CN', 'DIRECT'] not in rules):
+        raise ValueError('missing or invalid policy rules')
+    return {k: v for k, v in groups.items() if k.startswith('地区-')}
 
 
 def validate_matrix(config, captured):
@@ -383,24 +501,25 @@ def validate_matrix(config, captured):
             if not members or len(groups[key]) != len(members) or set(groups[key]) != members:
                 raise ValueError('regional members mismatch')
 
-    check_groups(_policy_groups(captured['shadowrocket-config.conf']), set(names))
+    check_groups(_policy_groups(captured['shadowrocket-config.conf'], set(names)), set(names))
     wanted = set(names)
-    endpoints, compatible = {}, {}
+    endpoints = {name: uri_identity(line) for name, line in zip(names, lines)}
+    compatible = {}
     for fmt in ('clash', 'stash-modern', 'stash-legacy'):
+        if fmt.startswith('stash') and config.get('url'):
+            stash_refresh.check(captured[fmt + '.yaml'].decode(), stash_refresh.update_url('stash', config['url']))
         profile = yaml.safe_load(captured[fmt + '.yaml'])
         nodes = {p['name']: p for p in profile['proxies']}
         if set(nodes) != wanted or len(nodes) != len(profile['proxies']):
             raise ValueError('client projection mismatch')
         groups = {g['name']: g['proxies'] for g in profile['proxy-groups'] if g['name'].startswith('地区-')}
         check_groups(groups, wanted)
-        if fmt == 'clash':
-            endpoints = {n: (host(node['server']), int(node['port'])) for n, node in nodes.items()}
-        elif fmt == 'stash-modern':
-            if any((host(node['server']), int(node['port'])) != endpoints[n] for n, node in nodes.items()):
-                raise ValueError('Stash address mismatch')
+        if any(yaml_identity(node) != endpoints[n] for n, node in nodes.items()):
+            raise ValueError('client endpoint mismatch')
+        if fmt == 'stash-modern':
             compatible = {n: yaml_endpoint(node) for n, node in nodes.items() if legacy_stash_supported(node)}
             wanted = set(compatible)
-        elif any(yaml_endpoint(node) != compatible[n] for n, node in nodes.items()):
+        elif fmt == 'stash-legacy' and any(yaml_endpoint(node) != compatible[n] for n, node in nodes.items()):
             raise ValueError('legacy Stash endpoint mismatch')
 
 
@@ -451,6 +570,10 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
             if state.exists() and not force:
                 previous = json.loads(state.read_text())
                 failed = previous.get('passed') is False
+                if lkg_dir and not failed:
+                    import unified_lkg
+                    failed = not (previous.get('staged') and
+                                  unified_lkg.published(Path(lkg_dir).parent, previous.get('batch')))
                 interval = FAILURE_INTERVAL if failed else INTERVAL
                 if (failed or not lkg_missing) and 0 <= now - previous['last_started'] < interval:
                     return 0
@@ -473,7 +596,7 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
                 ]
                 for fmt in ordered:
                     variants.append(_probe(config, 'public', batch, deadline, variant=fmt, capture=captured))
-                    if fmt == 'stash-modern' and config.get('original_stash_url'):
+                    if fmt in ('stash-modern', 'stash-legacy') and config.get('original_stash_url'):
                         variants.append(_probe(config, 'original-download', batch, deadline, variant=fmt))
                     if direct_url:
                         variants.append(_probe(config, 'direct-origin', batch, deadline, variant=fmt,
@@ -505,6 +628,9 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
                        'variants_passed': variants_ok if variants else None,
                        'staged': bool(passed and lkg_dir), 'recovered': sum(
                            row.get('recovered', False) for row in results + variants)}
+            if lkg_dir:
+                summary['candidate_passed'] = passed
+                summary['publication_receipt'] = unified_lkg.RECEIPT if passed else None
             if reason:
                 summary['reason'] = reason
             payload = {'last_started': now, **summary, 'observations': results}

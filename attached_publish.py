@@ -3,6 +3,7 @@ import base64
 import copy
 import json
 import secrets
+import time
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import yaml
@@ -216,7 +217,7 @@ def apply_checked(config, file, ident, source, path, cf_path, checked, remote, a
     all_before = get(config,'collection','all')
     if not all_before or all_before.get('subscriptions',[]).count(source)!=1:
         raise ValueError('原统一订阅须唯一引用此来源')
-    after = before if nodes == before_nodes else {**before,'content':yaml.safe_dump({'proxies':nodes},allow_unicode=True,sort_keys=False)}
+    after = before if nodes == before_nodes else {**before,'snapshot_at':int(time.time()),'content':yaml.safe_dump({'proxies':nodes},allow_unicode=True,sort_keys=False)}
     old_profiles = profiles(config) if after != before else None
     if path.exists():raise ValueError('先恢复上次协议事务')
     journal = {'backend_sha256':digest(config['subscription']['backend_url']),'attempted':[],

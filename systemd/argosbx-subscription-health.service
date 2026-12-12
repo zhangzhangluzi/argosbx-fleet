@@ -11,6 +11,7 @@ StateDirectory=argosbx-subscription-health
 StateDirectoryMode=0700
 UMask=0077
 ReadWritePaths=-/srv/argosbx/sub-lkg
+ExecStartPre=+/usr/bin/python3 -B /opt/argosbx-fleet/current/unified_lkg.py --observe-public /var/lib/argosbx-subscription-health
 ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/subscription_health.py %d/subscription.json /var/lib/argosbx-subscription-health/last.json --probe-matrix --lkg-dir /var/lib/argosbx-subscription-health/lkg --countries jp,us,tw
 ExecStartPost=+/usr/bin/python3 -B /opt/argosbx-fleet/current/subscription_health.py --sync-lkg /var/lib/argosbx-subscription-health/lkg /srv/argosbx/sub-lkg
 ExecStopPost=+-/usr/bin/python3 -B /opt/argosbx-fleet/current/unified_lkg.py

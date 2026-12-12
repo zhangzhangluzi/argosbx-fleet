@@ -21,7 +21,6 @@ def remote(config,server,command,payload=None,allow_restart=False):
     # an unknown outcome must be recovered through its transaction journal.
     external=config.get('external_hosts',{}).get(server)
     if external is not None:
-        candidates=[ssh_args(server,config)]
         envelope={key:external[key] for key in ('hostname','services')}
         if 'protocols' in external:
             if command not in ('inspect','plan','planned','apply','commit','recover'):
@@ -36,12 +35,12 @@ def remote(config,server,command,payload=None,allow_restart=False):
                 raise ValueError('外部主机通过 inspect 巡检，原生协议与域名命令需要本机接管状态')
             invocation='sudo -n /usr/bin/python3 -B /opt/argosbx-fleet/current/external_host.py'
         payload=envelope
-    elif command=='inspect':
-        from lease import ssh_candidates
-        candidates=list(ssh_candidates(config,server))
-    else:candidates=[ssh_args(server,config)]
-    if external is None:
+    else:
         invocation='python3 -B /opt/argosbx-fleet/current/agent.py '+command+(' --allow-restart' if allow_restart else '')
+    if command=='inspect':
+        from lease import ssh_candidates
+        candidates=list(ssh_candidates(config,server,inspection=True))
+    else:candidates=[ssh_args(server,config)]
     for index,candidate in enumerate(candidates):
         args=candidate+[invocation]
         timeout=35 if external is not None and 'protocols' not in external else 180
@@ -49,7 +48,12 @@ def remote(config,server,command,payload=None,allow_restart=False):
         except subprocess.TimeoutExpired:
             if index+1<len(candidates):continue
             raise
-        if p.returncode==255 and index+1<len(candidates):continue
+        if p.returncode==255 and index+1<len(candidates):
+            if external is not None and re.search(
+                    r'host key verification failed|host identification has changed|permission denied|'
+                    r'authentication failed|too many authentication failures|no matching host key', p.stderr, re.I):
+                raise RuntimeError(server+': SSH 身份或授权检查失败，停止巡检')
+            continue
         if p.returncode:raise RuntimeError(server+': '+p.stderr.strip()[:400])
         return json.loads(p.stdout)
 
@@ -86,7 +90,7 @@ PREFERRED = 'remote/var/lib/argosbx-seven-preferred/japan.json'
 
 def _collect_backup(root='/', now=None):
     """Executed on the coordinator over SSH stdin. Never archive slot aliases or token paths."""
-    import gzip, io, json, re, tarfile, time
+    import gzip, hashlib, io, json, re, tarfile, time
     from pathlib import Path
     import seven_lkg
 
@@ -129,6 +133,8 @@ def _collect_backup(root='/', now=None):
         for name in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml', 'shadowrocket.txt',
                      'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt', 'shadowrocket-tw.txt'):
             capture(folder / name, 'srv/argosbx/sub-lkg/active/' + name)
+        if folder != unified and str(active.readlink()) != target:
+            raise ValueError('unified generation changed during backup')
 
     seven = assets / 'sub-seven-lkg'
     slot = seven / 'epochs' / str(now // seven_lkg.SLOT_SECONDS)
@@ -145,7 +151,19 @@ def _collect_backup(root='/', now=None):
                 raise ValueError('invalid share identity')
             capture(folder / scope / token / asset, prefix + asset)
         capture(folder / seven_lkg.HEADERS_FILENAME, prefix + seven_lkg.HEADERS_FILENAME)
-        metadata['seven_created_at'] = int(folder.stat().st_mtime)
+        generation = folder / 'generation.json'
+        if generation.exists() or generation.is_symlink():
+            capture(generation, prefix + 'generation.json')
+            manifest = json.loads(files.pop('remote/' + prefix + 'generation.json'))
+            hashes = {Path(k).name: hashlib.sha256(body).hexdigest()
+                      for k, body in files.items() if k.startswith('remote/' + prefix)}
+            if (manifest.get('schema') != 1 or type(manifest.get('created')) is not int
+                    or manifest.get('files') != hashes):
+                raise ValueError('invalid seven-region manifest')
+            metadata['seven_created_at'] = manifest['created']
+        else:
+            # The previous publisher used the original generation mtime.
+            metadata['seven_created_at'] = int(folder.stat().st_mtime)
         if str(slot.readlink()) != target:
             raise ValueError('seven-region generation changed during backup')
     if db.read_bytes() != files['remote/var/lib/sub-store/sub-store.json']:
@@ -230,6 +248,40 @@ def _backup_coverage(files):
             'preferred': PREFERRED in files, 'unified_manifest': metadata.get('unified_layout') == 'generation'}
 
 
+def _backup_recovery(files, coverage):
+    """Require the current fleet's complete, validated exports before rotating backups."""
+    import recovery_drill as drill
+    import seven_lkg
+    metadata = json.loads(files.get('remote/manifest.json', b'{}'))
+    manifest = json.loads(files.get(UNIFIED_PREFIX + 'manifest.json', b'{}'))
+    problems = []
+    if metadata.get('schema') != 2:
+        problems.append('backup_manifest')
+    if not coverage['unified_manifest'] or coverage['unified'] != 8 or manifest.get('schema') != 1:
+        problems.append('unified')
+    if coverage['seven'] != len(seven_lkg.VARIANTS):
+        problems.append('seven')
+    if not coverage['preferred']:
+        problems.append('preferred')
+    if not problems:
+        try:
+            unified = {name: files[UNIFIED_PREFIX + name] for name in drill.UNIFIED_NAMES}
+            regions = {key: files[SEVEN_PREFIX + spec[1]] for key, spec in seven_lkg.VARIANTS.items()}
+            drill.validate_unified(unified)
+            drill.validate_seven(regions)
+            _, feeds = drill.validate_rules(
+                {'unified': {Path(k).stem: v for k, v in unified.items()}, 'seven': regions},
+                lambda name: files['remote/srv/argosbx/' + name])
+            if any(len(entries) != 1 for entries in feeds.values()):
+                problems.append('domain_set_references')
+        except Exception:
+            # Existing, authenticated backups remain inspectable across validator upgrades.
+            problems.append('snapshot_validation')
+    status = drill.original_status(manifest.get('created'), metadata.get('seven_created_at'))
+    return {'archive_complete': not problems, 'coverage_issues': problems,
+            'rotation_eligible': not problems and status['original_snapshots_fresh'], **status}
+
+
 def verify_backup(backup_file, passphrase_file):
     import tempfile
     src = Path(backup_file).expanduser()
@@ -253,7 +305,8 @@ def verify_backup(backup_file, passphrase_file):
         if json.loads(files.get('remote/manifest.json', b'{}')).get('schema') == 2:
             raise ValueError('备份缺少完整性清单')
         return {**report, 'verified': False, 'format': 'legacy', 'integrity_verified': False,
-                'status': 'required_paths_only'}
+                'status': 'required_paths_only', 'archive_complete': False, 'rotation_eligible': False,
+                'takeover_ready': False, 'live_authorization_verified': False}
     try:
         received = json.loads(integrity)
         salt = bytes.fromhex(received['salt'])
@@ -262,9 +315,11 @@ def verify_backup(backup_file, passphrase_file):
                 or not hmac.compare_digest(received['hmac'], expected['hmac'])):
             raise ValueError
         coverage = _backup_coverage(files)
+        recovery = _backup_recovery(files, coverage)
     except Exception:
         raise ValueError('备份完整性或内容校验失败') from None
-    return {**report, 'verified': True, 'format': 'v2', 'integrity_verified': True, 'coverage': coverage}
+    return {**report, 'verified': True, 'format': 'v2', 'integrity_verified': True,
+            'coverage': coverage, **recovery}
 
 
 def _send_backup_part(stamp, offset, window):
@@ -344,18 +399,51 @@ def _transfer_backup(config):
             return bytes(received)
 
 
+def _retain_backup(tmp_path, out_dir, requested, eligible, keep):
+    """Separate incomplete exports from rotation. Never prune pre-policy or named archives."""
+    import time
+    if requested is not None:
+        if eligible:
+            os.replace(tmp_path, requested)
+        else:
+            try:
+                os.link(tmp_path, requested)
+            except FileExistsError:
+                raise ValueError('新备份缺项或已过期，拒绝覆盖原文件') from None
+            tmp_path.unlink()
+        return requested
+    directory = out_dir if eligible else out_dir / 'partial'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o077:
+        raise ValueError('备份目录权限过宽或为符号链接')
+    stamp = time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())
+    with lock(out_dir / '.rotation.lock', timeout=10):
+        target = directory / f'fleet-backup-{stamp}-{os.urandom(6).hex()}.tar.gz.enc'
+        os.replace(tmp_path, target)
+        if keep > 0:
+            # The previous naming scheme has no random suffix and may hold the only
+            # readable backup for an older key. Only this policy's files may rotate.
+            pattern = re.compile(r'fleet-backup-\d{8}-\d{6}Z-[0-9a-f]{12}\.tar\.gz\.enc')
+            older = (p for p in directory.iterdir() if p != target and pattern.fullmatch(p.name)
+                     and not p.is_symlink() and p.is_file())
+            for stale in sorted(older, key=lambda p: p.stat().st_mtime_ns, reverse=True)[keep - 1:]:
+                stale.unlink(missing_ok=True)
+    return target
+
+
 def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5):
-    import tempfile, time
+    import tempfile
     key = resolve_passphrase_file(config, passphrase_file)
     coord = config['coordinator']
     remote_gz = _transfer_backup(config)
     out_dir = STATE / 'backups'
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target = Path(backup_file).expanduser() if backup_file else (out_dir / f"fleet-backup-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}.tar.gz.enc")
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    requested = Path(backup_file).expanduser() if backup_file else None
+    parent = requested.parent if requested is not None else out_dir
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     inv_path = Path(config_path or os.environ.get('ARGOSBX_SERVERS_FILE', DEFAULT)).expanduser().resolve()
     with tempfile.NamedTemporaryFile(mode='wb', delete=True) as plain, \
-         tempfile.NamedTemporaryFile(mode='wb', dir=target.parent, delete=False) as tmp_enc:
+         tempfile.NamedTemporaryFile(mode='wb', dir=parent, delete=False) as tmp_enc:
         tmp_path = Path(tmp_enc.name)
         try:
             os.chmod(tmp_path, 0o600)
@@ -378,18 +466,11 @@ def create_backup(config, config_path, backup_file=None, passphrase_file=None, k
             verified = verify_backup(tmp_path, key)
             if not verified['integrity_verified']:
                 raise ValueError('新备份缺少完整性证明')
-            os.replace(tmp_path, target)
+            target = _retain_backup(tmp_path, out_dir, requested, verified['rotation_eligible'], keep)
             verified['file'] = str(target)
-            os.chmod(target, 0o600)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-    if not backup_file and keep > 0:
-        existing = sorted((p for p in out_dir.glob('fleet-backup-*.tar.gz.enc') if p.is_file()),
-                          key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in existing[keep:]:
-            if stale != target:
-                stale.unlink(missing_ok=True)
     return {**verified, 'coordinator': coord, 'passphrase_file': str(key)}
 
 

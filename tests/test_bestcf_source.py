@@ -24,8 +24,10 @@ class PreferredSourceTests(unittest.TestCase):
 
             rows = ['first.example:8443#日本 原名', 'second.example#日本 備份',
                     'second.example#重复地址', '192.168.0.1#私网', 'third.example:0#坏端口']
-            result = publish_rows(rows, path, owner=owner, now=100)
+            selected = []
+            result = publish_rows(rows, path, owner=owner, now=100, endpoints_out=selected)
             self.assertEqual(result, {'nodes': 2, 'checked_at': 100})
+            self.assertEqual(selected, [('first.example', 8443), ('second.example', 443)])
             previous = nodes()
             self.assertEqual(previous, nodes())
             self.assertEqual([(n['server'], n['port']) for n in previous],
@@ -41,6 +43,15 @@ class PreferredSourceTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o640)
             publish_rows(['next.example#日本 新优选'], path, owner=owner, now=102)
             self.assertEqual([node['server'] for node in nodes()], ['next.example'])
+
+    def test_normalized_selection_is_the_actual_js_projection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'preferred' / 'japan.json'
+            selected = []
+            rows = ['Upper.EXAMPLE:443#A', 'Upper.EXAMPLE#B', 'other.example#A',
+                    '[2606:4700:0000:0000:0000:0000:0000:1111]:8443#C', '10.0.0.1#local']
+            publish_rows(rows, path, owner=(os.getuid(), os.getgid()), endpoints_out=selected)
+            self.assertEqual(selected, [('upper.example', 443), ('2606:4700::1111', 8443)])
 
     def test_migration_only_reads_the_existing_preferred_url(self):
         marker = 'return bestcfPreferredEntries(rows).map(f);'

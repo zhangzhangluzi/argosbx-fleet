@@ -16,8 +16,9 @@ from uuid import uuid4
 import yaml
 
 import bestcf_source
+import stash_refresh
 from dns_policy import shadowrocket_play_policy
-from seven_consistency import compare_members, uri_endpoint, vless_endpoint, yaml_endpoint
+from seven_consistency import compare_members, host, uri_endpoint, vless_endpoint, yaml_endpoint
 import seven_lkg
 from storage import atomic, lock, save
 from subscription_health import checked_variant, decode_uri_lines, legacy_stash_supported, probe_profile, read_config
@@ -120,6 +121,17 @@ def check_japan(nodes, groups):
 def check(body):
     _, nodes, groups = profile(body)
     return check_japan(nodes, groups)
+
+
+def check_preferred(source, nodes, groups):
+    """Compare the selected shared input to Clash before using Clash as the six-format reference."""
+    expected = Counter(source['endpoints'])
+    actual = Counter((host(nodes[name].get('server')), int(nodes[name].get('port') or 0))
+                     for name in members_of(JAPAN, groups, nodes))
+    if not expected or source['nodes'] != expected.total() or expected != actual:
+        raise RefreshError('preferred-source-mismatch', region=JAPAN, expected=source['nodes'],
+                           observed=actual.total(), missing=(expected - actual).total(),
+                           extra=(actual - expected).total())
 
 
 def fetch(token, *, target='ClashMeta', agent='FlClash/0.8.99', base=BASE, headers_out=None):
@@ -413,7 +425,8 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
     retained = bool(snapshot and snapshot['available'] and not published)
     published_batch = batch if published else None
     if retained:
-        published_batch = old.get('published_batch') or (old.get('batch') if old.get('published') else None)
+        published_batch = snapshot.get('batch') or old.get('published_batch') or (
+            old.get('batch') if old.get('published') else None)
     status = {'renderer_complete': rendered, 'published': published, 'snapshot': snapshot,
               'previous_retained': retained, 'published_batch': published_batch, 'delivery': delivery}
     # A partial round leaves unsampled formats untouched and visible as missing.
@@ -425,10 +438,12 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
             formats=comparisons, policy_coverage='membership')
     save(location, {'schema': 1, 'reference': reference, 'checked_at': now, 'batch': batch,
                     'latest_observed': latest, 'formats_consistent': consistent, **status})
+    scope = {'scope': 'observation', 'published': published, 'published_batch': published_batch,
+             'current_delivery': all(row['current_delivery'] for row in delivery.values()) if delivery else None}
     if drops:
-        log('seven-region-reference-drop', batch=batch, level='warning', formats=drops)
+        log('seven-region-reference-drop', batch=batch, level='warning', formats=drops, **scope)
     if recoveries:
-        log('seven-region-reference-recovered', batch=batch, level='info', formats=recoveries)
+        log('seven-region-reference-recovered', batch=batch, level='info', formats=recoveries, **scope)
 
 
 def delivery_probe(url, path, batch, agent, variant, expected, published):
@@ -520,12 +535,23 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
     return delivery
 
 
-def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None, preferred_config=None):
+def validate_stash_updates(bodies, original_url, token):
+    try:
+        expected = stash_refresh.seven_url(original_url, token)
+        for variant in ('stash-modern', 'stash-legacy'):
+            stash_refresh.check_seven(bodies[variant], expected)
+    except (ValueError, KeyError, TypeError):
+        raise RefreshError('invalid-stash-refresh-address') from None
+
+
+def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None, preferred_config=None,
+            original_stash_url=None):
     history = Path(history)
     batch = uuid4().hex
     token = None
     counts, comparisons, bodies = {}, {}, {}
     published = rendered = observation_failed = False
+    publication_warning = None
     delivery = None
     with lock(history.with_suffix('.lock'), timeout=2):
         previous = json.loads(history.read_text()) if history.exists() else {}
@@ -534,20 +560,31 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
         try:
             database = json.loads(Path(state).read_text())
             token = token_for_collection(database)
+            key = state_key(history)
+            if cache is not None:
+                # last.json on older versions could contain a withheld candidate. Also
+                # recover from a crash between the directory exchange and history save.
+                previous_body = seven_lkg.published_clash(cache)
+                if previous_body is not None:
+                    _, prior_nodes, prior_groups = profile(previous_body)
+                    previous['groups'] = observation(prior_nodes, prior_groups, key)
+                elif not previous.get('published_batch'):
+                    previous['groups'] = {}
             if preferred_config is not None:
                 try:
-                    source = bestcf_source.refresh(preferred_config)
+                    preferred = bestcf_source.refresh(preferred_config)
                 except Exception as error:
                     log('seven-region-preferred-refresh-failed', batch=batch, level='warning',
                         error_type=type(error).__name__)
                     raise
-                log('seven-region-preferred-source', batch=batch, **source)
+                log('seven-region-preferred-source', batch=batch, nodes=preferred['nodes'],
+                    checked_at=preferred['checked_at'])
             started = time.monotonic()
             metadata = {}
             body = fetch(token, headers_out=metadata) if cache is not None else fetch(token)
             _, nodes, groups = profile(body)
             entrances, exits = check_japan(nodes, groups)
-            observed = observation(nodes, groups, state_key(history))
+            observed = observation(nodes, groups, key)
             counts = {k: len(v) for k, v in observed.items()}
             source_ms = round(1000 * (time.monotonic() - started), 1)
             bodies['clash'] = body
@@ -559,9 +596,13 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                 log('seven-region-drop', batch=batch, level='warning', changes=drops)
             if any(2 * row['after'] <= row['before'] for row in drops.values()):
                 raise RefreshError('material-node-drop', regions=list(drops))
+            if preferred_config is not None:
+                check_preferred(preferred, nodes, groups)
             if cache is not None:
                 headers = {'clash': metadata}
                 bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers)
+                if original_stash_url is not None:
+                    validate_stash_updates(bodies, original_stash_url, token)
                 rendered = True
                 try:
                     comparisons = compare_formats(nodes, groups, bodies)
@@ -571,15 +612,22 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                         error_type=type(error).__name__, **details)
                 consistent = formats_consistency(comparisons)
                 if consistent is True:
-                    seven_lkg.publish(cache, bodies, tokens, owner, headers=headers)
+                    publication_warning = seven_lkg.publish(cache, bodies, tokens, owner, headers=headers, batch=batch)
                     published = True
+                    if publication_warning:
+                        log('seven-region-post-publication-failed', batch=batch, level='warning',
+                            error_type=publication_warning)
                 else:
                     # Keep the last verified generation on its original expiry schedule.
                     log('seven-region-snapshot-withheld', batch=batch, level='warning',
                         reason='comparison-incomplete' if consistent is None else 'format-mismatch')
             else:
                 rendered = True
-            save(history, {'checked_at': int(time.time()), 'groups': observed})
+            if published or cache is None:
+                save(history, {'checked_at': int(time.time()), 'groups': observed,
+                               'published_batch': batch if published else None})
+            elif not history.exists():
+                save(history, {'checked_at': 0, 'groups': previous.get('groups', {})})
         except (RefreshError, yaml.YAMLError):
             if cache is not None:
                 seven_lkg.mark_degraded(cache, owner)
@@ -607,7 +655,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                     log('seven-region-observation-failed', batch=batch, level='warning',
                         error_type=type(error).__name__)
         delivered = all(row['current_delivery'] for row in delivery.values()) if delivery else None
-        healthy = (not observation_failed and (cache is None or published)
+        healthy = (not observation_failed and not publication_warning and (cache is None or published)
                    and (probe_config is None or delivered is True))
         log('seven-region-healthy' if healthy else 'seven-region-partial', batch=batch,
             level='info' if healthy else 'warning', nodes=len(nodes), regions=counts,
@@ -624,7 +672,9 @@ if __name__ == '__main__':
         cache = seven_lkg.ROOT if args.prime_lkg or seven_lkg.ROOT.is_dir() else None
         probe_config = HEALTH_CONFIG if cache is not None and HEALTH_CONFIG.is_file() else None
         preferred_config = bestcf_source.CONFIG if bestcf_source.CONFIG.is_file() else None
-        entries, exits = refresh(cache=cache, probe_config=probe_config, preferred_config=preferred_config)
+        original = read_config(probe_config).get('original_stash_url') if probe_config else None
+        entries, exits = refresh(cache=cache, probe_config=probe_config, preferred_config=preferred_config,
+                                 original_stash_url=original)
         print('Japan CF source refresh verified:', entries, 'entrances,', exits, 'nodes')
     except RefreshError as error:
         log('seven-region-degraded', level='warning', **error.details)

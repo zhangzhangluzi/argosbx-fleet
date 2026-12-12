@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
+from source_proof import content_digest
 
 import yaml
 
@@ -110,10 +112,12 @@ def register(hostname, health, parameters):
 def inspect_protocols(state, health):
     matches = all(agent.sha(Path(path).read_text()) == expected for path, expected in state['native_sha256'].items())
     current = yaml.safe_load(agent.TARGET.read_text())
+    consistent = matches and current == export(agent.configs(state), state)
     return {**health, 'server_id': state['server_id'], 'protocols': state['protocols'],
             'certificates': state['certificates'], 'native_sha256': state['native_sha256'],
             'native_configuration_matches': matches, 'certificate_health': agent.certificate_health(state),
-            'source_matches': matches and current == export(agent.configs(state), state),
+            'source_matches': consistent,
+            'export_proof': {'sha256': content_digest(current), 'regenerated_at': int(time.time())} if consistent else None,
             'unfinished_transactions': [agent.JOURNAL.name] if agent.JOURNAL.exists() else []}
 
 

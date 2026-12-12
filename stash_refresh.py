@@ -1,6 +1,7 @@
 """Attach a stable Stash update URL to complete aggregate profiles."""
 import json
-from urllib.parse import parse_qsl, urlencode, urlsplit
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 PATHS = {
@@ -107,12 +108,47 @@ def template(script, name, url, *, staged_name=None):
 
 def check(body, url=None):
     lines = body.splitlines()
-    markers = [line for line in lines if line.startswith(MARKER)]
+    markers = [line for line in lines if re.match(r'^\s*#SUBSCRIBED(?:\s|$)', line)]
     if url is None:
         if markers:
             raise ValueError('此导出不应携带聚合订阅更新地址')
     elif not lines or lines[0] != MARKER + url or markers != [lines[0]]:
         raise ValueError('Stash 首行更新地址或订阅范围不匹配')
+
+
+def _seven_origin(url):
+    try:
+        if not isinstance(url, str) or re.search(r'[\s\x00-\x1f\\#]', url):
+            raise ValueError
+        parts = urlsplit(url)
+        if (parts.scheme != 'https' or not parts.hostname or parts.username is not None
+                or parts.port not in (None, 443, 8443) or parts.netloc.endswith(':')):
+            raise ValueError
+        return parts
+    except ValueError:
+        raise ValueError('七地区 Stash 更新来源不符合原 HTTPS 地址要求') from None
+
+
+def seven_url(original_stash_url, token):
+    """Use only the authority of the registered original download, never its private path."""
+    from seven_lkg import COLLECTION, TOKEN
+    parts = _seven_origin(original_stash_url)
+    if (not re.fullmatch(r'/[A-Za-z0-9_-]{20,}/download/collection/all', parts.path)
+            or parts.query != 'target=Stash' or not isinstance(token, str) or not re.fullmatch(TOKEN, token)):
+        raise ValueError('七地区 Stash 原下载地址或分享标识无效')
+    base = urlunsplit((parts.scheme, parts.netloc, COLLECTION, urlencode({'token': token}), ''))
+    return update_url('external-seven-stash', base)
+
+
+def check_seven(body, expected_url):
+    """Validate the exact registered refresh target even when YAML hashes match."""
+    from seven_lkg import COLLECTION, TOKEN
+    parts = _seven_origin(expected_url)
+    if parts.path != COLLECTION or not re.fullmatch(r'token=' + TOKEN + r'&target=Stash', parts.query):
+        raise ValueError('七地区 Stash 更新地址范围或格式无效')
+    if isinstance(body, bytes):
+        body = body.decode('utf-8')
+    check(body, expected_url)
 
 
 def deploy(links, settings):

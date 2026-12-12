@@ -1,5 +1,8 @@
 """Read-only subscription comparison from macOS and the installed US observer."""
 import argparse
+import ipaddress
+import socket
+import sys
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -17,35 +20,78 @@ from subscription_health import measure, measure_variant, variant_spec, variant_
 
 PATHS = ('public', 'caddy-origin', 'sub-store')
 
-# Only a scoped, authenticated SSH session can send rounds. The VPS uses
-# its installed collector, so a local upgrade does not interrupt its timer.
+FORMATS = ('clash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config',
+           'shadowrocket-jp', 'shadowrocket-us', 'shadowrocket-tw',
+           'original-stash-modern', 'original-stash-legacy')
+RETRIABLE = {'tls','dns','dns_or_connect','connect','first_byte','body_transfer','probe_deadline'}
 REMOTE = """
-import json, re, sys
+import json, sys
 from pathlib import Path
-from urllib.parse import urlsplit
 sys.path.insert(0, '/opt/argosbx-fleet/current')
-from subscription_health import measure_variant, read_config, measure, variant_spec
+from subscription_health import read_config
+from paired_subscription_health import remote_round
 cfg=read_config(Path('/etc/argosbx-fleet/subscription-health.json'))
-origin=urlsplit(cfg['url'])
 if cfg['observer']!='us' or 'substore_url' not in cfg:
     raise ValueError('缺少美国三段订阅探针')
-print(json.dumps({'minimum_by_prefix':cfg['minimum_by_prefix']}),flush=True)
+print(json.dumps({'minimum_by_prefix':cfg['minimum_by_prefix'],
+                  'country_prefixes':cfg.get('country_prefixes',{})}),flush=True)
 for line in sys.stdin:
-    run=json.loads(line)
-    variant=run.get('variant','clash')
-    expected_query,_,_=variant_spec(variant)
-    u=urlsplit(run['url'])
-    if ((u.scheme,u.netloc)!=(origin.scheme,origin.netloc)
-        or not re.fullmatch(r'/s/[A-Za-z0-9_-]{20,}',u.path)
-        or u.query!=expected_query or u.fragment
-        or not re.fullmatch(r'[0-9a-f]{32}',run['batch'])):
-        raise ValueError('同批探针须使用原统一订阅 HTTPS 地址')
-    cfg['url']=run['url']
-    observations=[measure(cfg,p,run['batch']) if variant=='clash'
-                  else measure_variant(cfg,p,run['batch'],variant=variant)
-                  for p in ('public','caddy-origin','sub-store')]
-    print(json.dumps(observations,separators=(',',':')),flush=True)
+    print(json.dumps(remote_round(cfg,json.loads(line)),separators=(',',':')),flush=True)
 """
+
+
+def remote_round(cfg, run):
+    from subscription_health import checked_variant, probe_profile
+    variant = run.get('variant', 'clash')
+    timeout = run.get('timeout', 6)
+    if (variant not in FORMATS + ('stash',) or type(timeout) != int or not 5 <= timeout <= 12
+            or not re.fullmatch(r'[0-9a-f]{32}', run['batch'])):
+        raise ValueError('invalid probe request')
+    kind = variant.removeprefix('original-')
+    original = variant != kind
+    expected = cfg['original_stash_url'] if original else variant_url(cfg['url'], kind)
+    if run['url'] != expected:
+        raise ValueError('unregistered subscription address')
+    def one(path):
+        if original:
+            # Compare the same download route through public HTTPS, local
+            # Caddy with its real SNI, and the loopback collection renderer.
+            u = urlsplit(expected)
+            target = urlunsplit(('http', '127.0.0.1:3001', u.path, u.query, '')) if path == 'sub-store' else expected
+            def validate(body):
+                return checked_variant(body, kind, cfg['minimum_by_prefix'],
+                                       country_prefixes=cfg.get('country_prefixes'),
+                                       stash_update_url=variant_url(cfg['url'], 'stash'))
+            row,_ = probe_profile(target, path, cfg['observer'], run['batch'],
+                                  variant_spec(kind)[1], validate, timeout=timeout)
+            return row
+        return (measure({**cfg, 'url':expected}, path, run['batch'], timeout=timeout) if kind=='clash'
+                else measure_variant(cfg, path, run['batch'], variant=kind, timeout=timeout))
+    return [one(path) for path in PATHS]
+
+
+def original_download(inventory):
+    u = urlsplit(inventory['subscription']['backend_url'])
+    if u.scheme != 'https' or u.username is not None or u.fragment or u.query or not u.hostname:
+        raise ValueError('invalid download address')
+    return urlunsplit(u._replace(path=u.path.rstrip('/')+'/download/collection/all', query='target=Stash'))
+
+
+def path_hint(url):
+    """Classify the resolver result after the request. Never record host or address."""
+    try:
+        u = urlsplit(url)
+        values = {ipaddress.ip_address(r[4][0]) for r in socket.getaddrinfo(
+            u.hostname, u.port or 443, type=socket.SOCK_STREAM)}
+        virtual = any(ip in ipaddress.ip_network('198.18.0.0/15') for ip in values)
+        info = {'address_families': sorted({v.version for v in values}), 'benchmark_range':virtual}
+        if sys.platform == 'darwin' and values:
+            result = subprocess.run(['/sbin/route','-n','get',str(sorted(values,key=str)[0])],
+                                    capture_output=True,text=True,timeout=3)
+            info['tunnel_route'] = bool(re.search(r'interface:\s+utun[0-9]+',result.stdout))
+        return info
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {'unavailable':True}
 
 
 def public_url(inventory):
@@ -89,21 +135,25 @@ def observer(inventory):
     if selected is None:
         raise RuntimeError('未能与协调机建立已验证的订阅观测会话')
     try:
-        yield selected, greeting['minimum_by_prefix']
+        yield selected, greeting
     finally:
         close_process(selected)
 
 
 def collect(peer, mac, timeout, variant='clash'):
     batch = uuid4().hex
-    target_url = mac['url'] if variant == 'clash' else variant_url(mac['url'], variant)
+    kind = variant.removeprefix('original-')
+    original = kind != variant
+    target_url = mac['original_stash_url'] if original else variant_url(mac['url'], kind)
     payload = {'batch': batch, 'url': target_url}
+    if timeout != 6:
+        payload['timeout'] = timeout
     if variant != 'clash':
         payload['variant'] = variant
     peer.stdin.write(json.dumps(payload) + '\n')
     peer.stdin.flush()
     local = (measure(mac, 'public', batch, timeout=timeout) if variant == 'clash'
-             else measure_variant(mac, 'public', batch, variant=variant, timeout=timeout))
+             else measure_variant(mac, 'original-download' if original else 'public', batch, variant=kind, timeout=timeout))
     others = receive(peer, 42)
     if (not isinstance(others, list) or len(others) != len(PATHS)
             or [r.get('path') for r in others] != list(PATHS)
@@ -118,14 +168,39 @@ def collect(peer, mac, timeout, variant='clash'):
 
 def main(args):
     inventory = read(args.inventory)
-    variants = (['clash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config']
+    variants = (FORMATS
                 if getattr(args, 'all_formats', False) else [getattr(args, 'format', 'clash')])
-    with observer(inventory) as (peer, minimum):
-        mac = {'url': public_url(inventory), 'observer': 'mac', 'minimum_by_prefix': minimum}
+    with observer(inventory) as (peer, greeting):
+        mac = {'url': public_url(inventory), 'observer': 'mac', **greeting}
+        if any(v.startswith('original-') for v in variants):
+            mac['original_stash_url'] = original_download(inventory)
         for count in range(args.rounds):
             started = time.monotonic()
+            cohort = uuid4().hex
+            hashes = {}
             for fmt in variants:
-                print(json.dumps(collect(peer, mac, args.timeout, variant=fmt), separators=(',', ':')), flush=True)
+                first = collect(peer, mac, args.timeout, variant=fmt)
+                address = mac['original_stash_url'] if fmt.startswith('original-') else mac['url']
+                first.update(attempt=1, round_id=cohort, mac_resolver_sample=path_hint(address))
+                local = first['observations'][0]
+                if local['passed']:
+                    hashes[fmt] = local['profile_sha256']
+                if fmt.startswith('original-'):
+                    base = fmt.removeprefix('original-')
+                    first['same_as_unified'] = (hashes[fmt]==hashes[base]
+                                                 if base in hashes and fmt in hashes else None)
+                print(json.dumps(first, separators=(',', ':')), flush=True)
+                if any(row.get('stage') in RETRIABLE or row.get('http_status') in (502,503,504,522,524)
+                       for row in first['observations']):
+                    time.sleep(.5)
+                    retry = collect(peer, mac, args.timeout, variant=fmt)
+                    retry.update(attempt=2, round_id=cohort, first_batch=first['batch'],
+                                 mac_resolver_sample=path_hint(address))
+                    if retry['observations'][0]['passed']:
+                        hashes[fmt]=retry['observations'][0]['profile_sha256']
+                    if fmt.startswith('original-') and fmt in hashes and base in hashes:
+                        retry['same_as_unified'] = hashes[fmt]==hashes[base]
+                    print(json.dumps(retry, separators=(',', ':')), flush=True)
             if count+1 < args.rounds:
                 time.sleep(max(0, args.interval - (time.monotonic() - started)))
 
@@ -137,7 +212,7 @@ if __name__ == '__main__':
     parser.add_argument('--interval', type=int, default=15, choices=range(8, 61), metavar='8..60')
     parser.add_argument('--timeout', type=int, default=6, choices=range(5, 13), metavar='5..12')
     parser.add_argument('--format', default='clash',
-                        choices=['clash', 'stash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config'])
+                        choices=FORMATS+('stash',))
     parser.add_argument('--all-formats', action='store_true')
     options = parser.parse_args()
     try:

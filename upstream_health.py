@@ -281,6 +281,36 @@ def update_row(source, item, before, now):
     return row
 
 
+def snapshot_evidence(rows, state_dir, now, preferred=Path('/var/lib/argosbx-seven-preferred/japan.json')):
+    """Separate template age, re-export verification and the live preferred input."""
+    try:
+        verified = json.loads((Path(state_dir)/'verified-exports.json').read_bytes())
+    except (OSError, ValueError):
+        verified = {}
+    for row in rows:
+        if row.get('kind') != 'snapshot':
+            continue
+        r = verified.get(row['name']) if isinstance(verified, dict) else None
+        stamp = r.get('regenerated_at') if isinstance(r, dict) else None
+        if (type(stamp) is int and 0 < stamp <= now and row.get('passed')
+            and r.get('content_sha256') and r['content_sha256'] == row.get('content_sha256')):
+            row['verified_regeneration_at'] = stamp
+            row['regeneration_age_seconds'] = int(now-stamp)
+        if row['name'] == 'external-seven-de':
+            try:
+                data = json.loads(preferred.read_bytes())
+                stamp = data['checked_at']
+                if (data['schema']!=1 or type(stamp) is not int or not 0 < stamp <= now
+                        or not isinstance(data['rows'], list) or not data['rows']):
+                    raise ValueError('invalid input age')
+                row['preferred_checked_at'] = stamp
+                row['preferred_age_seconds'] = int(now-stamp)
+                row['preferred_status'] = 'stale' if now-stamp >= 2700 else 'current'
+            except (KeyError, ValueError, OSError, TypeError):
+                row['preferred_status'] = 'unknown'
+    return rows
+
+
 def with_ages(row, now):
     visible = dict(row)
     visible.pop('content_sha256', None)
@@ -340,7 +370,7 @@ def run(instance, database=DATABASE, state_dir=STATE_DIR, now=None, checker=chec
             value = {'schema': 1, 'observer': instance, 'last_attempt': now, 'status': 'failed',
                      'error_type': type(error).__name__, 'sources': list(old.values())}
         save(path, value)
-        value['sources'] = [with_ages(row, now) for row in value['sources']]
+        value['sources'] = [with_ages(row, now) for row in snapshot_evidence(value['sources'], state_dir, now)]
         return value
 
 
@@ -361,9 +391,8 @@ def summary(instance, state_dir=STATE_DIR, now=None):
             raise ValueError('invalid status')
         if now - last > 2 * INTERVAL or last > now + 300:
             status = 'stale'
-        rows = []
-        for row in value['sources']:
-            rows.append(with_ages(safe_row(row), now))
+        normalized = [safe_row(row, private=True) for row in value['sources']]
+        rows = [with_ages(r,now) for r in snapshot_evidence(normalized,state_dir,now)]
         return {'configured': True, 'status': status, 'last_attempt': last, 'sources': rows}
     except Exception:
         return {'configured': True, 'status': 'unknown'}

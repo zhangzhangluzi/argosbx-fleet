@@ -63,6 +63,101 @@ def capture_metadata_fixture(*args, headers_out):
 
 
 class RefreshTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def refresh_fixture(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:
+            root = Path(folder)
+            history, cache, state = root / 'last.json', root / 'cache', root / 'state.json'
+            state.write_text(json.dumps({'tokens': [
+                {'name': 'external-seven', 'type': 'col', 'token': 'collection-fixture-value'},
+                {'name': 'external-seven-shadowrocket-config', 'type': 'file', 'token': 'policy-fixture-value'},
+            ]}))
+            owner = (root.stat().st_uid, root.stat().st_gid)
+
+            def run(size, *, preferred=None, mismatch=False):
+                bodies = matrix(size)
+                if mismatch:
+                    bodies['stash-modern'] = bodies['stash-modern'].replace(b'node.invalid', b'changed.invalid', 1)
+
+                def fetch(_token, *, target='ClashMeta', agent='', base=b.BASE, headers_out=None):
+                    headers_out['Content-Type'] = 'text/plain; charset=utf-8'
+                    return next(bodies[name] for name, (path, _, mode, ua) in b.seven_lkg.VARIANTS.items()
+                                if mode == target and base == b.ORIGIN + path and (target != 'Stash' or agent == ua))
+
+                with (patch.object(b, 'fetch', side_effect=fetch),
+                      patch.object(b.bestcf_source, 'refresh', return_value=preferred)):
+                    b.refresh(state, history, cache=cache, owner=owner,
+                              preferred_config='fixture' if preferred else None)
+
+            yield run, history, cache, messages
+
+    def test_withheld_batch_never_becomes_the_drop_baseline_even_on_upgrade(self):
+        with self.refresh_fixture() as (run, history, cache, messages):
+            run(15)
+            healthy = history.read_bytes()
+            prior = b.seven_lkg.published_clash(cache)
+            run(8, mismatch=True)
+            self.assertEqual(history.read_bytes(), healthy)
+            self.assertEqual(b.seven_lkg.published_clash(cache), prior)
+            with self.assertRaisesRegex(b.RefreshError, 'material-node-drop'):
+                run(5)
+            # v1.2.82 could leave a newer but unpublished observation in last.json.
+            b.seven_lkg._latest(cache).joinpath(b.seven_lkg.MANIFEST).unlink()
+            legacy = json.loads(healthy)
+            legacy.pop('published_batch')
+            legacy['groups'][b.JAPAN] = legacy['groups'][b.JAPAN][:8]
+            history.write_text(json.dumps(legacy))
+            with self.assertRaisesRegex(b.RefreshError, 'material-node-drop'):
+                run(5)
+            self.assertEqual(b.seven_lkg.published_clash(cache), prior)
+            run(14)
+            self.assertEqual(len(json.loads(history.read_bytes())['groups'][b.JAPAN]), 14)
+            self.assertFalse((cache / 'degraded').exists())
+            self.assertNotIn('private.invalid', messages.getvalue())
+
+    def test_source_subset_and_same_count_substitution_cannot_publish_even_when_formats_agree(self):
+        with self.refresh_fixture() as (run, history, cache, messages):
+            selected = {'nodes': 15, 'checked_at': 100, 'endpoints': [('private.invalid', 443)] * 15}
+            run(15, preferred=selected)
+            prior = b.seven_lkg.published_clash(cache)
+            for size, selected_endpoints in (
+                (11, [('private.invalid', 443)] * 15),
+                (15, [('private.invalid', 443)] * 14 + [('private.invalid', 8443)]),
+                (15, [('private.invalid', 443)] * 14 + [('other.invalid', 443)]),
+            ):
+                with self.assertRaisesRegex(b.RefreshError, 'preferred-source-mismatch'):
+                    run(size, preferred={**selected, 'endpoints': selected_endpoints})
+                self.assertEqual(b.seven_lkg.published_clash(cache), prior)
+            run(11, preferred={**selected, 'nodes': 11, 'endpoints': [('private.invalid', 443)] * 11})
+            self.assertEqual(len(json.loads(history.read_bytes())['groups'][b.JAPAN]), 11)
+            self.assertNotIn('.invalid', messages.getvalue())
+            self.assertNotIn('endpoints":', messages.getvalue())
+
+    def test_reference_recovery_identifies_unpublished_observation(self):
+        with self.refresh_fixture() as (run, history, cache, messages):
+            run(15)
+            run(11)
+            published = json.loads(history.read_bytes())['published_batch']
+            run(15, mismatch=True)
+            events = [json.loads(line) for line in messages.getvalue().splitlines()]
+            event, = [e for e in events if e['event'] == 'seven-region-reference-recovered']
+            self.assertEqual(event['scope'], 'observation')
+            self.assertFalse(event['published'])
+            self.assertEqual(event['published_batch'], published)
+            self.assertNotEqual(event['batch'], published)
+
+    def test_history_write_interrupted_after_commit_uses_real_slot_on_next_round(self):
+        with self.refresh_fixture() as (run, history, cache, _):
+            run(8)
+            previous = history.read_bytes()
+            with patch.object(b, 'save', side_effect=OSError('fixture')), self.assertRaises(OSError):
+                run(15)
+            self.assertEqual(history.read_bytes(), previous)
+            batch = b.seven_lkg.snapshot_status(cache)['batch']
+            with self.assertRaisesRegex(b.RefreshError, 'material-node-drop'):
+                run(5)
+            self.assertEqual(json.loads(history.with_suffix('.p1.json').read_bytes())['published_batch'], batch)
+
     def test_fetch_records_only_safe_exact_headers(self):
         reply = io.BytesIO(b'fixture body')
         reply.headers = Message()
@@ -601,7 +696,7 @@ class RefreshTests(unittest.TestCase):
             def update(path):
                 self.assertEqual(path, config)
                 calls.append('input')
-                return {'nodes': 15, 'checked_at': 100}
+                return {'nodes': 15, 'checked_at': 100, 'endpoints': [('private.invalid', 443)] * 15}
 
             def export(_token):
                 calls.append('export')

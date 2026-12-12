@@ -103,6 +103,7 @@ class BackupTests(unittest.TestCase):
             self.assertFalse(any('fixture-' in path or '/epochs/' in path or '/1234' in path for path in files))
             self.assertIn(fleetctl.UNIFIED_PREFIX + 'manifest.json', files)
             self.assertIn(fleetctl.SEVEN_PREFIX + 'response-headers.json', files)
+            self.assertEqual(json.loads(files['remote/manifest.json'])['seven_created_at'], now)
             files['local/servers.json'] = b'{"coordinator":"us"}'
             self.assertEqual(fleetctl._backup_coverage(files), {
                 'rules': 1, 'seven': 6, 'unified': 8, 'preferred': True, 'dropins': 1, 'unified_manifest': True})
@@ -113,6 +114,15 @@ class BackupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '规则资产'):
                 fleetctl._backup_coverage(files)
             slot = regions / 'epochs' / str(now // seven.SLOT_SECONDS)
+            generation = slot.resolve() / 'generation.json'
+            generation.write_text('{"schema":1,"created":123,"files":{}}')
+            with self.assertRaisesRegex(ValueError, 'manifest'):
+                fleetctl._collect_backup(root, now)
+            generation.unlink()
+            # Backups collected while the previous publisher is installed remain readable.
+            with tarfile.open(fileobj=io.BytesIO(fleetctl._collect_backup(root, now)), mode='r:gz') as tar:
+                metadata = json.loads(fleetctl._read_backup(tar)['remote/manifest.json'])
+            self.assertEqual(metadata['seven_created_at'], int(slot.stat().st_mtime))
             slot.unlink()
             slot.symlink_to('../../out-of-bounds')
             with self.assertRaisesRegex(ValueError, 'generation'):
@@ -142,6 +152,8 @@ class BackupTests(unittest.TestCase):
             legacy = fleetctl.verify_backup(write(), key)
             self.assertFalse(legacy['verified'])
             self.assertEqual(legacy['format'], 'legacy')
+            self.assertFalse(legacy['takeover_ready'])
+            self.assertFalse(legacy['rotation_eligible'])
             files['remote/manifest.json'] = b'{"schema":2}'
             with self.assertRaisesRegex(ValueError, '完整性清单'):
                 fleetctl.verify_backup(write(), key)
@@ -162,6 +174,30 @@ class BackupTests(unittest.TestCase):
             with self.subTest(name=name), tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r:gz') as tar:
                 with self.assertRaises(ValueError):
                     fleetctl._read_backup(tar)
+
+    def test_missing_or_expired_exports_never_displace_the_last_full_or_legacy_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / 'fleet-backup-20241211-101011Z.tar.gz.enc'
+            previous.write_bytes(b'legacy')
+            incoming = root / 'temporary'
+            def retain(data, eligible, requested=None):
+                incoming.write_bytes(data)
+                return fleetctl._retain_backup(incoming, root, requested, eligible, 1)
+
+            full = retain(b'good', True)
+            for index in range(7):
+                retain(str(index).encode(), False)
+            self.assertEqual(len(list((root / 'partial').glob('*.enc'))), 1)
+            self.assertEqual(full.read_bytes(), b'good')
+            for target in (full, previous):
+                with self.assertRaisesRegex(ValueError, '拒绝覆盖'):
+                    retain(b'not complete', False, target)
+            self.assertEqual(full.read_bytes(), b'good')
+            next_full = retain(b'new good', True)
+            self.assertFalse(full.exists())
+            self.assertEqual(next_full.read_bytes(), b'new good')
+            self.assertEqual(previous.read_bytes(), b'legacy')
 
     def test_encrypted_backup_and_verify_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -192,6 +228,10 @@ class BackupTests(unittest.TestCase):
                 self.assertTrue(out['integrity_verified'])
                 self.assertEqual(out['format'], 'v2')
                 self.assertEqual(out['coverage']['seven'], 0)
+                self.assertFalse(out['archive_complete'])
+                self.assertIn('seven', out['coverage_issues'])
+                self.assertFalse(out['rotation_eligible'])
+                self.assertFalse(out['takeover_ready'])
                 self.assertEqual(backup_path.stat().st_mode & 0o777, 0o600)
                 key = Path(out['passphrase_file'])
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)

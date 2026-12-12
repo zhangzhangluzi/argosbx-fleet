@@ -26,6 +26,9 @@ FILES += ['subscription_health.py','paired_subscription_health.py','systemd/argo
 FILES += ['upstream_health.py','upstream_health_setup.py','systemd/argosbx-upstream-health@.service']
 FILES += ['local_source.py', 'unified_lkg.py', 'recovery_drill.py']
 
+FILES += ['source_proof.py', 'resource_health.py', 'standby_probe.py', 'standby_bundle.py',
+          'systemd/argosbx-resource-health.service', 'systemd/argosbx-resource-health.timer']
+
 def package(destination):
     manifest=json.loads((ROOT/'versions.json').read_text());files=FILES+[str(p.relative_to(ROOT)) for p in sorted((ROOT/'templates').glob('*'))]
     hashes={f:hashlib.sha256((ROOT/f).read_bytes()).hexdigest() for f in files}

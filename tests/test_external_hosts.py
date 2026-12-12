@@ -13,6 +13,7 @@ from unittest.mock import patch
 import external_host
 import fleet
 import fleetctl
+import lease
 import servers
 
 
@@ -21,6 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ExternalHostsTest(unittest.TestCase):
     def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.enterContext(patch.object(fleet, 'WORKSPACE', Path(workspace.name)))
         self.config = json.loads((ROOT / 'templates/servers.example.json').read_text())
         self.config['subscription']['protected_sources'] = {'external-example': 'a' * 64}
         self.host = {
@@ -70,6 +74,95 @@ class ExternalHostsTest(unittest.TestCase):
         self.assertEqual(proxy[2], 'none')
         self.assertIn('StrictHostKeyChecking=yes', proxy)
         self.assertEqual(proxy[-3:-1], ['-W', '%h:%p'])
+
+    def inspection_config(self):
+        config = fleet.Inventory(copy.deepcopy(self.config))
+        config.workspace = fleet.WORKSPACE / 'private inventory'
+        spare = copy.deepcopy(config['servers'][0])
+        spare.update(id='alt', name='ALT', ipv4='192.0.2.20', ipv6=None,
+                     domains={'ipv4': 'alt.example.net', 'ipv6': None, 'cf': None})
+        spare['subscription']['name'] = 'argo-alt'
+        spare['ssh'].update(host=spare['ipv4'], known_hosts='jump.known', identity_file='jump.key')
+        config['servers'].append(spare)
+        host = copy.deepcopy(self.host)
+        host['ssh'].update(inspection_jump_server='alt', known_hosts='target.known', identity_file='target.key')
+        config['external_hosts'] = {'extra': host}
+        return fleet.validate(config)
+
+    def test_optional_inspection_jump_is_distinct_active_and_native(self):
+        for jump in ('jp', 'extra', 'unknown', None, '', ['alt']):
+            cfg = self.inspection_config()
+            cfg['external_hosts']['extra']['ssh']['inspection_jump_server'] = jump
+            with self.subTest(jump=jump), self.assertRaisesRegex(ValueError, '巡检跳板'):
+                fleet.validate(cfg)
+        cfg = self.inspection_config()
+        cfg['servers'][-1]['status'] = 'pending'
+        with self.assertRaisesRegex(ValueError, '巡检跳板'):
+            fleet.validate(cfg)
+        cfg = self.inspection_config()
+        cfg['servers'][0]['ssh']['inspection_jump_server'] = 'alt'
+        with self.assertRaisesRegex(ValueError, '巡检跳板'):
+            fleet.validate(cfg)
+
+    def test_optional_route_keeps_host_pins_workspace_and_normal_deployment_path(self):
+        cfg = self.inspection_config()
+        before = copy.deepcopy(cfg)
+        routes = list(lease.ssh_candidates(cfg, 'extra', inspection=True))
+        self.assertEqual(len(routes), 2)
+        primary, backup = routes
+        self.assertEqual(list(lease.ssh_candidates(cfg, 'extra')), [primary])
+        self.assertEqual(lease.reachable_ssh_args(cfg, 'extra'), primary)
+        self.assertEqual(fleet.ssh_args('extra', cfg), primary)
+        self.assertEqual(cfg, before)
+        self.assertNotEqual(primary, backup)
+        for args, expected in zip(routes, ('root@192.0.2.10', 'root@192.0.2.20')):
+            self.assertEqual(args[2], 'none')
+            self.assertEqual(args[-1], 'operator@192.0.2.80')
+            self.assertEqual(sum(arg.startswith('ProxyCommand=') for arg in args), 1)
+            self.assertIn('ForwardAgent=no', args)
+            self.assertIn('StrictHostKeyChecking=yes', args)
+            self.assertIn('UserKnownHostsFile=' + str(cfg.workspace / 'target.known'), args)
+            hop = shlex.split(next(arg.partition('=')[2] for arg in args if arg.startswith('ProxyCommand=')))
+            self.assertEqual(hop[2], 'none')
+            self.assertIn('StrictHostKeyChecking=yes', hop)
+            self.assertEqual(hop[-3:], ['-W', '%h:%p', expected])
+        self.assertIn('UserKnownHostsFile=' + str(cfg.workspace / 'jump.known'), hop)
+        del cfg['external_hosts']['extra']['ssh']['inspection_jump_server']
+        self.assertEqual(list(lease.ssh_candidates(cfg, 'extra', inspection=True)), [primary])
+
+    def test_transport_retry_is_limited_to_inspect_on_both_external_agent_types(self):
+        failed = subprocess.CompletedProcess([], 255, '', 'connection timed out')
+        success = subprocess.CompletedProcess([], 0, '{"services_active":true}', '')
+        cfg = self.inspection_config()
+        for attached in (False, True):
+            if attached:
+                cfg['external_hosts']['extra']['protocols'] = {}
+            for fault in (failed, subprocess.TimeoutExpired('ssh', 35)):
+                with self.subTest(attached=attached, fault=type(fault)), \
+                        patch.object(fleetctl.subprocess, 'run', side_effect=[fault, success]) as run:
+                    self.assertTrue(fleetctl.remote(cfg, 'extra', 'inspect')['services_active'])
+                    self.assertEqual(run.call_count, 2)
+                    first, second = run.call_args_list
+                    self.assertIn('root@192.0.2.10', ' '.join(first.args[0]))
+                    self.assertIn('root@192.0.2.20', ' '.join(second.args[0]))
+                    self.assertEqual(first.args[0][-1], second.args[0][-1])
+                    self.assertEqual(first.kwargs['input'], second.kwargs['input'])
+        for action in ('plan', 'planned', 'apply', 'commit', 'recover'):
+            with self.subTest(action=action), patch.object(fleetctl.subprocess, 'run', return_value=failed) as run:
+                with self.assertRaises(RuntimeError):
+                    fleetctl.remote(cfg, 'extra', action, {})
+                self.assertEqual(run.call_count, 1)
+                self.assertNotIn('root@192.0.2.20', ' '.join(run.call_args.args[0]))
+
+    def test_agent_errors_and_identity_failures_do_not_try_another_route(self):
+        cfg = self.inspection_config()
+        for code, text in ((1, 'failed agent'), (255, 'Host key verification failed.'),
+                           (255, 'Permission denied (publickey).')):
+            failure = subprocess.CompletedProcess([], code, '', text)
+            with self.subTest(text=text), patch.object(fleetctl.subprocess, 'run', return_value=failure) as run:
+                with self.assertRaises(RuntimeError):
+                    fleetctl.remote(cfg, 'extra', 'inspect')
+                self.assertEqual(run.call_count, 1)
 
     def test_inspect_uses_external_agent_and_rejects_native_mutations(self):
         config = {**self.config, 'external_hosts': {'extra': self.host}}

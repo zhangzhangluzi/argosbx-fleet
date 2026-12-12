@@ -29,6 +29,23 @@ FILES += ['local_source.py', 'unified_lkg.py', 'recovery_drill.py']
 FILES += ['source_proof.py', 'resource_health.py', 'standby_probe.py', 'standby_bundle.py',
           'systemd/argosbx-resource-health.service', 'systemd/argosbx-resource-health.timer']
 
+FILES += ['ha/90-sub-store-guard.conf',
+          'ha/fleet-ha-certs.service',
+          'ha/fleet-ha-certs.timer',
+          'ha/fleet-ha-publish.service',
+          'ha/fleet-ha-publish.timer',
+          'ha/fleet-ha-receive.service',
+          'ha/fleet-ha-watch.service',
+          'ha/fleet-ha-watch.timer',
+          'ha_bridge.py',
+          'ha_certs.py',
+          'ha_delivery.py',
+          'ha_dns.py',
+          'ha_guard.cjs',
+          'ha_payload.py',
+          'ha_routes.py',
+          'ha_watch.py']
+
 def package(destination):
     manifest=json.loads((ROOT/'versions.json').read_text());files=FILES+[str(p.relative_to(ROOT)) for p in sorted((ROOT/'templates').glob('*'))]
     hashes={f:hashlib.sha256((ROOT/f).read_bytes()).hexdigest() for f in files}

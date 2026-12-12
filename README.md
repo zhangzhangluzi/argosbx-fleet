@@ -341,3 +341,11 @@ v1.2.23 的验证矩阵包含 Node.js 24.22.2 LTS 与 Sub-Store 2.44.2。现有�
 - 在持有清单的管理机运行 `python3 paired_subscription_health.py servers.json --rounds 1 --all-formats --timeout 12`，用同一轮 ID 关联 Mac、公网、Caddy 与 Sub-Store。10 项含 3 个国家和 2 个原 Stash 下载入口，各项首测和重试独立保留。DNS 样本只反映探针当时的解析结果。
 - `python3 source_proof.py servers.json` 从已登记的外部主机重建导出摘要，在协调机以 substore 身份对照回环接口导出的 ClashMeta 节点，兼容 URI 与 YAML。导出前后核验受保护的来源对象，回执绑定原始内容。加 `--record` 才写回验证时间。摘要不符、时间过旧均拒绝，未知的原始生成时间仍保留为未知。可选字段 `external_hosts.<id>.ssh.inspection_jump_server` 仅在巡检传输失败后生效，需事先授权独立来源，写操作沿用原路。
 - 备份须分别检查 `archive_complete`、`rotation_eligible` 与原始快照时间。缺项或过期的归档不替换最后可用包。`python3 standby_bundle.py BACKUP --config servers.json --passphrase-file KEYFILE` 在回环地址验证临时 TLS、8 份统一及国家、6 份七地区、4 份静态资源和 2 份域名列表。加 `--send jp` 在已经安装同版本的日本备用机重复演练。仅传入重建的测试节点、合成授权和公开规则，原快照时间不改。该操作不证明真实证书或实时授权就绪，不会自动改 DNS。不可据此直接开放接管。
+
+### 可选的订阅自动接管
+维护包只提供组件。启用前要分别准备主机与备用机的私有配置、单域 DNS 权限和两份单域证书，原有代理服务无需停机。
+1. 备用机使用 `ha_routes.render` 增加限定来源的同步路由和两个只读下载站点。先校验 Caddy 配置，再热加载。接收进程 `fleet-ha-receive.service` 仅监听 Unix 套接字。初始授权账本必须绑定三个独立的分享摘要并保持未启用。
+2. 主机使用不同的密钥签名发布请求与撤销请求。在临时库执行合成撤销并确认回执。仅在核对 Sub-Store 2.44.39 单写进程与同步写库行为后，保留原 NODE_OPTIONS 并预加载 `ha_guard.cjs`，单独重启 Sub-Store。撤销未获确认会阻止写入并退出，由原服务重启。更换版本、外部写库、离线恢复前须停用接管并重新核对授权。不得回滚撤销账本。新分享需重新核准。
+3. 主机 `fleet-ha-publish.timer` 每三分钟发送已校验快照，保留原生成时间，最多两小时。证书变更时同步，备用机 `fleet-ha-certs.timer` 验证证书链、私钥、有效期与回环 TLS。确认快照与当前授权一致才启用账本。
+4. 在备用机运行 `python3 -B ha_watch.py /etc/argosbx-ha/watch.json` 只读核对实际入口。两个域名、授权、证书和全部下载验收通过后再启用 `fleet-ha-watch.timer`。每分钟核对固定源站，网络错误与 5xx 需复验。连续三轮失败、备用快照剩余至少十五分钟且已就绪才切换该 A 记录。连续五轮恢复才回切。DNS 缓存会影响客户端实际切换时间。
+5. 停用时先停止巡检计时器并等在途任务结束，核对 DNS 实际值与状态文件。主机恢复后分别恢复受管记录，保留备用下载直到缓存过期。确认备用机不再交付任何分享后才能撤下写保护，随后方可退回不含这些组件的维护包。冲突或不确定写入需人工核实，不能直接删除状态重试。

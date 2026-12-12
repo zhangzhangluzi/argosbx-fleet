@@ -1,0 +1,16 @@
+[Unit]
+Description=Check both subscription origins and switch eligible DNS records
+Wants=network-online.target
+After=network-online.target fleet-ha-receive.service caddy-sub.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+StateDirectory=argosbx-ha-watch
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ha_watch.py /etc/argosbx-ha/watch.json --enable
+TimeoutStartSec=3min
+PrivateTmp=yes
+ProtectSystem=strict

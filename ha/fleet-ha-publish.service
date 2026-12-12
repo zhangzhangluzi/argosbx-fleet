@@ -1,0 +1,15 @@
+[Unit]
+Description=Publish validated subscription snapshots and certificate renewals
+Wants=network-online.target
+After=network-online.target sub-store.service caddy-sub.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ha_bridge.py publish
+TimeoutStartSec=4min
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/argosbx-ha

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the replicated certificate inbox every three minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=3min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

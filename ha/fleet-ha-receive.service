@@ -1,0 +1,25 @@
+[Unit]
+Description=Receive and serve verified subscription snapshots
+After=local-fs.target
+
+[Service]
+Type=simple
+User=argosbx-ha
+Group=caddy-sub
+SupplementaryGroups=argosbx-ha
+StateDirectory=argosbx-ha
+StateDirectoryMode=0700
+RuntimeDirectory=argosbx-ha
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ha_bridge.py serve
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

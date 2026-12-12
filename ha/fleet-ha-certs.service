@@ -1,0 +1,13 @@
+[Unit]
+Description=Validate subscription certificate renewals and verify the live TLS endpoints
+After=fleet-ha-receive.service caddy-sub.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ha_certs.py apply /etc/argosbx-ha/watch.json /var/lib/argosbx-ha/tls.inbox /var/lib/argosbx-ha-tls
+TimeoutStartSec=3min
+PrivateTmp=yes
+ProtectSystem=full

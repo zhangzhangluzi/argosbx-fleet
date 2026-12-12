@@ -16,6 +16,7 @@ import uuid
 import yaml
 
 from servers import check_profile
+from seven_lkg import FALLBACK_SOURCE as SEVEN_FALLBACK_SOURCE, PRIMARY_SOURCE as SEVEN_PRIMARY_SOURCE
 from storage import atomic, lock, save
 
 INTERVAL = 1800
@@ -23,9 +24,9 @@ MAX_BODY = 512 * 1024
 TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
 WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
              '%{time_appconnect} %{time_starttransfer} %{time_total}\t%header{x-subscription-fallback}'
-             '\t%header{cf-ray}\t%header{cf-cache-status}')
+             '\t%header{cf-ray}\t%header{cf-cache-status}\t%header{x-subscription-source}')
 BACKEND_PATH = re.compile(r'/[A-Za-z0-9_-]+/(?:api/file/clash|download/collection/all)\Z')
-FALLBACK_SOURCES = frozenset({'lkg-cache', 'seven-lkg-cache'})
+FALLBACK_SOURCES = frozenset({'lkg-cache', SEVEN_FALLBACK_SOURCE})
 CF_RAY_COLO = re.compile(r'[0-9a-f]{16,32}-([A-Z]{3})\Z', re.IGNORECASE | re.ASCII)
 CF_CACHE_STATES = frozenset({'BYPASS', 'DYNAMIC', 'EXPIRED', 'HIT', 'MISS', 'REVALIDATED', 'STALE',
                              'UPDATING', 'NONE', 'UNKNOWN', 'NONE/UNKNOWN'})
@@ -72,7 +73,7 @@ def check_body(body, minimum_by_prefix):
 
 
 def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
-                  fallback_source='lkg-cache'):
+                  fallback_source='lkg-cache', primary_source=None):
     """Return a sanitized observation and a body only for a fresh, valid response."""
     local = path == 'sub-store'
     result = {'time_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
@@ -97,8 +98,11 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
         metrics, *headers = summary.decode('ascii', errors='replace').split('\t')
-        source, ray, cache_status = headers or ('', '', '')
+        if len(headers) not in (0, 3, 4):
+            raise ValueError('invalid probe headers')
+        source, ray, cache_status, primary = (headers + ['', '', '', ''])[:4]
         source = source.strip().casefold()
+        primary = primary.strip().casefold()
         status, verify, *times = metrics.split()
         timings = dict(zip(TIMINGS, map(float, times), strict=True))
         result.update(curl_exit=probe.returncode, http_status=int(status),
@@ -122,10 +126,15 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
             result['stage'] = 'http_status'
         elif probe.returncode or len(body) > MAX_BODY:
             result['stage'] = 'body_transfer'
-        elif source and source not in FALLBACK_SOURCES:
+        elif source and primary:
+            result['stage'] = 'conflicting_response_sources'
+        elif (source and source not in FALLBACK_SOURCES) or (primary and primary != SEVEN_PRIMARY_SOURCE):
             result['stage'] = 'unknown_response_source'
         elif source and source != fallback_source:
             result.update(stage='unexpected_fallback_scope', fallback_source=source)
+        elif primary and (primary != primary_source or fallback_source != SEVEN_FALLBACK_SOURCE
+                          or path not in ('public', 'caddy-origin')):
+            result['stage'] = 'unexpected_primary_scope'
         else:
             result['stage'] = 'body_validation'
             if source:
@@ -134,6 +143,8 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
             result.update(servable=True, nodes=count)
             if source:
                 result['stage'] = 'static_fallback'
+            elif primary:
+                result.update(stage='static_primary', passed=True, primary_source=primary, profile_sha256=digest)
             else:
                 result.update(stage='complete', passed=True, profile_sha256=digest)
                 return result, body

@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import stat
@@ -16,6 +17,37 @@ NOW = 1_790_123_456
 
 
 class SevenLkgTests(unittest.TestCase):
+    def test_complete_safe_headers_are_published_with_their_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'cache'
+            owner = (os.getuid(), os.getgid())
+            slot = root / 'epochs' / str(NOW // lkg.SLOT_SECONDS)
+            lkg.publish(root, PAYLOADS, TOKENS, owner, NOW)
+            self.assertFalse((slot / lkg.HEADERS_FILENAME).exists())
+            headers = {variant: {} for variant in lkg.VARIANTS}
+            headers['clash'] = {
+                'Content-Type': 'text/yaml; charset=utf-8',
+                'Content-Disposition': 'attachment; filename="caf\xe9.yaml"',
+                'ETag': 'W/"fixture"',
+            }
+            lkg.publish(root, PAYLOADS, TOKENS, owner, NOW, headers=headers)
+            stored = slot / lkg.HEADERS_FILENAME
+            self.assertEqual(json.loads(stored.read_text()), headers)
+            self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o640)
+            previous = slot.readlink()
+            for invalid in (
+                {'clash': headers['clash']},
+                {**headers, 'clash': {'Set-Cookie': 'private'}},
+                {**headers, 'clash': {'Profile-Title': 'first\r\nsecond'}},
+                {**headers, 'clash': {'Profile-Title': 'control-\x85'}},
+                {**headers, 'clash': {'Profile-Title': 'Unicode-\u4e2d'}},
+                {**headers, 'clash': {'Profile-Title': 'x' * (lkg.MAX_HEADER_VALUE + 1)}},
+            ):
+                with self.subTest(headers=invalid), self.assertRaises(ValueError):
+                    lkg.publish(root, PAYLOADS, TOKENS, owner, NOW, headers=invalid)
+                self.assertEqual(slot.readlink(), previous)
+                self.assertEqual(json.loads(stored.read_text()), headers)
+
     def test_all_formats_are_private_and_publish_under_their_own_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'cache'
@@ -84,6 +116,10 @@ handle @ti_unified {
         self.assertEqual(after.count('handle_errors 5xx'), 1)
         self.assertNotIn(COL_TOKEN, after)
         self.assertNotIn(POLICY_TOKEN, after)
+        primary = country_routes.lkg_render(after, raw_path=raw, seven_primary=True)
+        self.assertIn(country_routes.SEVEN_PRIMARY_MARKER, primary)
+        self.assertEqual(primary, country_routes.lkg_render(primary, raw_path=raw))
+        self.assertEqual(after, country_routes.lkg_render(primary, raw_path=raw, seven_primary=False))
 
 
 if __name__ == '__main__':

@@ -234,6 +234,7 @@ LKG_PROXY_ERRORS = '''(fleet_lkg_upstream_errors) {
 LKG_START = '# BEGIN FLEET SUB LKG'
 LKG_END = '# END FLEET SUB LKG'
 SEVEN_LKG_MARKER = '# FLEET SEVEN LKG'
+SEVEN_PRIMARY_MARKER = '# FLEET SEVEN STATIC PRIMARY'
 LKG_LEGACY_STASH = (
     r'(?i)(?:\bstash[/\s]+(?:[0-2]\.|3\.[0-5](?:\.|\s|$))|'
     r'\bstash[\s_-]*mac[/\s]+4\.[0-2](?:\.|\s|$)|'
@@ -262,7 +263,56 @@ def lkg_admission(block):
     return block
 
 
-def seven_lkg_routes(root, upstream='127.0.0.1:3001'):
+def seven_dynamic(root, upstream):
+    return [
+        f'reverse_proxy {upstream} {{',
+        ' @fleet_seven_failure status 5xx',
+        ' handle_response @fleet_seven_failure {',
+        '  error 503',
+        ' }',
+        ' @fleet_seven_success status 200',
+        ' handle_response @fleet_seven_success {',
+        '  @fleet_seven_degraded file {',
+        f'   root {root}',
+        '   try_files /degraded',
+        '  }',
+        '  route {',
+        '   error @fleet_seven_degraded 503',
+        '   copy_response',
+        '  }',
+        ' }',
+        '}',
+    ]
+
+
+def seven_snapshot_matcher(name, root, *conditions):
+    auth = str(root) + '/epochs/{fleet_seven_slot}/{http.vars.fleet_seven_scope}/{query.token}'
+    return [
+        f'@{name} {{',
+        *(f' {value}' for value in conditions),
+        ' file {',
+        f'  root {auth}',
+        '  try_files /{http.vars.fleet_seven_asset}',
+        ' }',
+        '}',
+    ]
+
+
+def seven_snapshot_proxy(socket_path, role):
+    return [
+        f'reverse_proxy {json.dumps("unix/" + str(socket_path))} {{',
+        ' header_up X-Fleet-Snapshot-Scope {http.vars.fleet_seven_scope}',
+        ' header_up X-Fleet-Snapshot-Asset {http.vars.fleet_seven_asset}',
+        f' header_up X-Fleet-Snapshot-Role {role}',
+        ' transport http {',
+        '  dial_timeout 1s',
+        '  response_header_timeout 2s',
+        ' }',
+        '}',
+    ]
+
+
+def seven_lkg_routes(root, upstream='127.0.0.1:3001', *, primary=False, socket_path=seven_fallback.SOCKET):
     agent = '{http.request.header.User-Agent}'
     target = '{http.vars.fleet_seven_target}'
     path = '{http.request.uri.path}'
@@ -332,58 +382,62 @@ def seven_lkg_routes(root, upstream='127.0.0.1:3001'):
     for name, condition, asset in choices:
         lines.extend((f'  @fleet_seven_{name}_asset expression `{condition}`',
                       f'  vars @fleet_seven_{name}_asset fleet_seven_asset {asset}'))
-    lines += [
-        f'  reverse_proxy {upstream} {{',
-        '   @fleet_seven_failure status 5xx',
-        '   handle_response @fleet_seven_failure {',
-        '    error 503',
-        '   }',
-        '   @fleet_seven_success status 200',
-        '   handle_response @fleet_seven_success {',
-        '    @fleet_seven_degraded file {',
-        f'     root {root}',
-        '     try_files /degraded',
-        '    }',
-        '    route {',
-        '     error @fleet_seven_degraded 503',
-        '     copy_response',
-        '    }',
-        '   }',
-        '  }',
-        ' }',
-        '}',
-    ]
+    dynamic = seven_dynamic(root, upstream)
+    if primary:
+        # A declined snapshot goes through the original renderer. A Unix
+        # transport error before response headers goes through handle_errors.
+        proxy = seven_snapshot_proxy(socket_path, 'primary')
+        proxy[-1:-1] = [
+            ' @fleet_seven_primary_miss status 4xx 5xx',
+            ' handle_response @fleet_seven_primary_miss {',
+            '  route {',
+            '   vars fleet_seven_attempt dynamic',
+            *('   ' + line for line in dynamic),
+            '  }',
+            ' }',
+        ]
+        primary_route = [
+            SEVEN_PRIMARY_MARKER,
+            *seven_snapshot_matcher('fleet_seven_primary', root),
+            'handle @fleet_seven_primary {',
+            ' route {',
+            '  vars fleet_seven_attempt primary',
+            *('  ' + line for line in proxy),
+            ' }',
+            '}',
+            'handle {',
+            *(' ' + line for line in dynamic),
+            '}',
+        ]
+        lines.extend('  ' + line for line in primary_route)
+    else:
+        lines.extend('  ' + line for line in dynamic)
+    lines.extend((' }', '}'))
     return lines
 
 
-def seven_lkg_error_handler(root, socket_path=seven_fallback.SOCKET):
+def seven_lkg_error_handler(root, socket_path=seven_fallback.SOCKET, *, primary=False, upstream='127.0.0.1:3001'):
     # Slot presence selects a candidate. Only the private gateway may serve it.
-    auth = str(root) + '/epochs/{fleet_seven_slot}/{http.vars.fleet_seven_scope}/{query.token}'
-    asset = '{http.vars.fleet_seven_asset}'
-    return [
-        '  @fleet_seven_cached {',
-        '   method GET',
-        '   expression `{http.vars.fleet_seven_scope} in ["collection", "policy"]`',
-        '   file {',
-        f'    root {auth}',
-        f'    try_files /{asset}',
-        '   }',
-        '  }',
-        '  handle @fleet_seven_cached {',
-        '   encode gzip',
-        f'   reverse_proxy {json.dumps("unix/" + str(socket_path))} {{',
-        '    header_up X-Fleet-Snapshot-Scope {http.vars.fleet_seven_scope}',
-        f'    header_up X-Fleet-Snapshot-Asset {asset}',
-        '    transport http {',
-        '     dial_timeout 1s',
-        '     response_header_timeout 2s',
-        '    }',
-        '   }',
-        '  }',
+    lines = []
+    if primary:
+        lines += [
+            '@fleet_seven_primary_dial expression `{http.vars.fleet_seven_attempt} == "primary"`',
+            'handle @fleet_seven_primary_dial {',
+            f' reverse_proxy {upstream}',
+            '}',
+        ]
+    lines += [
+        *seven_snapshot_matcher('fleet_seven_cached', root, 'method GET',
+                                'expression `{http.vars.fleet_seven_scope} in ["collection", "policy"]`'),
+        'handle @fleet_seven_cached {',
+        ' encode gzip',
+        *(' ' + line for line in seven_snapshot_proxy(socket_path, 'fallback')),
+        '}',
     ]
+    return ['  ' + line for line in lines]
 
 
-def lkg_routes(raw_path, seven_root=None):
+def lkg_routes(raw_path, seven_root=None, *, seven_primary=False):
     scope = '{http.vars.fleet_lkg_scope}'
     fmt = '{http.vars.fleet_lkg_format}'
     agent = '{http.request.header.User-Agent}'
@@ -421,10 +475,10 @@ def lkg_routes(raw_path, seven_root=None):
             '}',
         ]
     if seven_root is not None:
-        lines += seven_lkg_routes(seven_root)
+        lines += seven_lkg_routes(seven_root, primary=seven_primary)
     lines += ['handle_errors 5xx {', ' route {']
     if seven_root is not None:
-        lines += seven_lkg_error_handler(seven_root)
+        lines += seven_lkg_error_handler(seven_root, primary=seven_primary)
     for name, condition, asset in choices:
         lines += [
             f'  @lkg_{name} expression ' + chr(96) + condition + chr(96),
@@ -474,7 +528,7 @@ def lkg_routes(raw_path, seven_root=None):
     return '\n'.join(lines) + '\n'
 
 
-def lkg_render(text, *, raw_path=None, seven_root=None):
+def lkg_render(text, *, raw_path=None, seven_root=None, seven_primary=None):
     if text.count(LKG_START) != text.count(LKG_END) or text.count(LKG_START) > 1:
         raise ValueError('静态兜底缓存标记异常')
     if LKG_START in text:
@@ -483,6 +537,8 @@ def lkg_render(text, *, raw_path=None, seven_root=None):
             raise ValueError('静态兜底缓存标记异常')
         if seven_root is None and SEVEN_LKG_MARKER in text[left:right]:
             seven_root = seven_lkg.ROOT
+        if seven_primary is None:
+            seven_primary = SEVEN_PRIMARY_MARKER in text[left:right]
         text = text[:left] + text[right + len(LKG_END) + 1:]
     start, end = '# BEGIN TI UNIFIED SUBSCRIPTION\n', '# END TI UNIFIED SUBSCRIPTION\n'
     if text.count(start) != 1 or text.count(end) != 1:
@@ -499,7 +555,7 @@ def lkg_render(text, *, raw_path=None, seven_root=None):
         if len(includes) != 1:
             raise ValueError('无法确认 Sub-Store 管理通配路由的导入位置')
         point = includes[0].start()
-        rendered = rendered[:point] + lkg_routes(raw_path, seven_root) + rendered[point:]
+        rendered = rendered[:point] + lkg_routes(raw_path, seven_root, seven_primary=seven_primary) + rendered[point:]
     else:
         rendered += lkg_routes(raw_path)
     rendered += text[finish + len(end):]
@@ -520,14 +576,15 @@ def lkg_raw_path(path):
     return raw[0] if raw else None
 
 
-def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL, *, enable_seven=False):
+def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL, *, enable_seven=False, seven_primary=None):
     if journal.exists():
         raise ValueError('订阅缓存兜底路由有待恢复事务')
     LKG_ROOT.mkdir(mode=0o755, parents=True, exist_ok=True)
     before = path.read_text()
     if enable_seven and not (seven_lkg.ROOT / 'epochs' / str(int(time.time()) // seven_lkg.SLOT_SECONDS)).is_dir():
         raise ValueError('七地区兜底缺少近期完整快照')
-    after = lkg_render(before, raw_path=lkg_raw_path(path), seven_root=seven_lkg.ROOT if enable_seven else None)
+    after = lkg_render(before, raw_path=lkg_raw_path(path), seven_root=seven_lkg.ROOT if enable_seven else None,
+                       seven_primary=seven_primary)
     if before == after:
         return {'changed': False}
     if SEVEN_LKG_MARKER in after and not seven_fallback.SOCKET.is_socket():
@@ -669,7 +726,7 @@ if __name__=='__main__':
     import argparse
     import sys
     from storage import lock
-    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','geo-stage','geo-finish','geo-recover','lkg-stage','lkg-seven-stage','lkg-finish','lkg-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
+    parser=argparse.ArgumentParser();parser.add_argument('command',choices=['upgrade','finish','recover','compress','compression-finish','compression-recover','raw-compress','raw-compression-finish','raw-compression-recover','ads-stage','ads-finish','ads-recover','geo-stage','geo-finish','geo-recover','lkg-stage','lkg-seven-stage','lkg-seven-primary-stage','lkg-seven-dynamic-stage','lkg-finish','lkg-recover','retired-stage','retired-finish','retired-recover']);command=parser.parse_args().command
     with lock('/etc/argosbx-fleet/agent.lock',timeout=30 if command=='raw-compression-recover' else 0):
         if command=='retired-stage':result=retired_stage(json.load(sys.stdin)['countries'])
         elif command.startswith('retired-'):result=retired_finish(command=='retired-recover')
@@ -682,6 +739,8 @@ if __name__=='__main__':
         elif command=='geo-stage':result=stage_geo()
         elif command.startswith('geo-'):result=geo_finish(command=='geo-recover')
         elif command in ('lkg-stage', 'lkg-seven-stage'):result=stage_lkg(enable_seven=command=='lkg-seven-stage')
+        elif command in ('lkg-seven-primary-stage', 'lkg-seven-dynamic-stage'):
+            result = stage_lkg(enable_seven=True, seven_primary=command=='lkg-seven-primary-stage')
         elif command.startswith('lkg-'):result=lkg_finish(command=='lkg-recover')
         else:result=upgrade() if command=='upgrade' else finish(command=='recover')
         print(json.dumps(result))

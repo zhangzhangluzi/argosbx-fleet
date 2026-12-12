@@ -100,13 +100,25 @@ def check(body):
     return check_japan(nodes, groups)
 
 
-def fetch(token, *, target='ClashMeta', agent='FlClash/0.8.99', base=BASE):
+def fetch(token, *, target='ClashMeta', agent='FlClash/0.8.99', base=BASE, headers_out=None):
     query = {'token': token}
     if target:
         query['target'] = target
     req = Request(base + '?' + urlencode(query), headers={'User-Agent': agent})
     with urlopen(req, timeout=15) as response:
-        return response.read(MAX_BODY + 1)
+        body = response.read(MAX_BODY + 1)
+        if headers_out is not None:
+            values = {}
+            for name in seven_lkg.HEADER_NAMES:
+                entries = response.headers.get_all(name, [])
+                if len(entries) > 1:
+                    raise ValueError('ambiguous seven-region response header')
+                if entries:
+                    values[name] = entries[0]
+            validated = seven_lkg.validate_response_headers(values)
+            headers_out.clear()
+            headers_out.update(validated)
+        return body
 
 
 def fingerprint(key, value):
@@ -256,7 +268,7 @@ def variant_counts(body, variant):
     return uri_counts(body)
 
 
-def capture_variants(body, state, token, expected):
+def capture_variants(body, state, token, expected, *, headers_out=None):
     tokens = {
         seven_lkg.COLLECTION: token,
         seven_lkg.POLICY: seven_lkg.share_token(state, 'external-seven-shadowrocket-config', 'file'),
@@ -274,7 +286,9 @@ def capture_variants(body, state, token, expected):
 
     def capture(variant):
         path, _, target, agent = seven_lkg.VARIANTS[variant]
-        data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path)
+        metadata = {}
+        options = {} if headers_out is None else {'headers_out': metadata}
+        data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path, **options)
         try:
             counts = variant_counts(data, variant)
             reference_counts = legacy_expected if variant == 'stash-legacy' else expected
@@ -287,11 +301,18 @@ def capture_variants(body, state, token, expected):
             raise
         except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
             raise RefreshError('invalid-variant', variant=variant, error_type=type(error).__name__) from None
-        return variant, data
+        return variant, data, metadata
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        bodies = dict(pool.map(capture, (name for name in seven_lkg.VARIANTS if name != 'clash')))
+        captured = list(pool.map(capture, (name for name in seven_lkg.VARIANTS if name != 'clash')))
+    bodies = {variant: data for variant, data, _ in captured}
     bodies['clash'] = body
+    if headers_out is not None:
+        metadata = {'clash': headers_out.get('clash', {})}
+        metadata.update({variant: values for variant, _, values in captured})
+        validated = seven_lkg.validate_snapshot_headers(metadata)
+        headers_out.clear()
+        headers_out.update(validated)
     return bodies, tokens
 
 
@@ -392,7 +413,7 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
 
     def check_path(path):
         result, _ = probe_profile(url, path, 'us', batch, 'FlClash/0.9.1', validate, timeout=5,
-                                  fallback_source=seven_lkg.FALLBACK_SOURCE)
+                                  fallback_source=seven_lkg.FALLBACK_SOURCE, primary_source=seven_lkg.PRIMARY_SOURCE)
         return result
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -419,7 +440,7 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
         return hashlib.sha256(body).hexdigest(), sum(counts.values())
 
     result, _ = probe_profile(variant_url, 'public', 'us', batch, agent, validate_variant, timeout=5,
-                              fallback_source=seven_lkg.FALLBACK_SOURCE)
+                              fallback_source=seven_lkg.FALLBACK_SOURCE, primary_source=seven_lkg.PRIMARY_SOURCE)
     log('seven-region-format-probe', batch=batch, variant=variant, observation=result)
 
 
@@ -445,7 +466,8 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                     raise
                 log('seven-region-preferred-source', batch=batch, **source)
             started = time.monotonic()
-            body = fetch(token)
+            metadata = {}
+            body = fetch(token, headers_out=metadata) if cache is not None else fetch(token)
             _, nodes, groups = profile(body)
             entrances, exits = check_japan(nodes, groups)
             observed = observation(nodes, groups, state_key(history))
@@ -460,7 +482,8 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             if any(2 * row['after'] <= row['before'] for row in drops.values()):
                 raise RefreshError('material-node-drop', regions=list(drops))
             if cache is not None:
-                bodies, tokens = capture_variants(body, database, token, counts)
+                headers = {'clash': metadata}
+                bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers)
                 try:
                     comparisons = compare_formats(nodes, groups, bodies)
                 except Exception as error:
@@ -468,7 +491,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                         error_type=type(error).__name__)
                 consistent = formats_consistency(comparisons)
                 if consistent is True:
-                    seven_lkg.publish(cache, bodies, tokens, owner)
+                    seven_lkg.publish(cache, bodies, tokens, owner, headers=headers)
                     published = True
                 else:
                     # Keep the last verified generation on its original expiry schedule.

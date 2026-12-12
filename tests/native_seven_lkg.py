@@ -17,7 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from country_routes import seven_lkg_error_handler, seven_lkg_routes
 import seven_lkg as lkg
-from seven_fallback import SnapshotServer
+from seven_fallback import PRIMARY_SOURCE, SnapshotServer
 from subscription_health import checked_variant, probe_profile
 
 CADDY = os.environ.get('FLEET_CADDY', '/usr/local/bin/caddy')
@@ -25,6 +25,14 @@ TOKENS = {lkg.COLLECTION: 'test-collection-secret', lkg.POLICY: 'test-policy-sec
 BODIES = {key: ('cached-' + key).encode() for key in lkg.VARIANTS}
 BODIES['clash'] = (b'proxies: [{name: fixture}]\nproxy-groups: [{name: group, proxies: [fixture]}]\n'
                    b'rules: ["MATCH,DIRECT"]\nrule-providers: {fixture: {type: http}}\n')
+RESPONSE_HEADERS = {
+    variant: {'Content-Type': 'application/yaml; charset=utf-8' if asset.endswith('.yaml') else 'text/plain; charset=utf-8',
+              'Profile-Title': 'base64:Zml4dHVyZQ==',
+              'Content-Disposition': f'attachment; filename="{asset}"',
+              'ETag': f'W/"fixture-{variant}"'}
+    for variant, (_, asset, _, _) in lkg.VARIANTS.items()
+}
+RESPONSE_HEADERS['clash']['Subscription-Userinfo'] = 'upload=100; download=200; total=10000'
 WRONG = 'wrong-authorization-24'
 MODE = 'ok'
 
@@ -35,7 +43,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         values = parse_qs(path.query)
         if MODE == 'failure':
             status, body = 500, b'origin-failure'
-        elif values.get('token') != [TOKENS.get(path.path)]:
+        elif (values.get('token') != [TOKENS.get(path.path)]
+              or TOKENS.get(path.path) in self.server.revoked_tokens):
             status, body = 401, b'origin-auth'
         elif values.get('only'):
             status, body = 200, b'filtered-origin'
@@ -56,14 +65,127 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def request(port, path, agent='curl', method='GET', headers=None):
+def request_response(port, path, agent='curl', method='GET', headers=None):
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
     try:
         conn.request(method, path, headers={'User-Agent': agent, **(headers or {})})
         with conn.getresponse() as result:
-            return result.status, result.getheader('X-Subscription-Fallback'), result.read()
+            return result.status, {name.lower(): value for name, value in result.getheaders()}, result.read()
     finally:
         conn.close()
+
+
+def request(port, path, agent='curl', method='GET', headers=None):
+    status, received, body = request_response(port, path, agent, method, headers)
+    return status, received.get('x-subscription-fallback'), body
+
+
+def primary_request(port, path, agent='curl', headers=None):
+    status, received, body = request_response(port, path, agent, headers=headers)
+    return status, received.get('x-subscription-source'), body
+
+
+def check_primary(port, collection, policy, root, database, token_db, origin, fallback_socket):
+    global MODE
+    for path, agent, variant in (
+        (collection, 'FlClash/0.9.1', 'clash'),
+        (collection + '&platform=mihomo', 'curl', 'clash'),
+        (collection + '&target=Stash', 'Stash/3.6.0', 'stash-modern'),
+        (collection, 'Stash/3.4.0', 'stash-legacy'),
+        (collection, 'Shadowrocket/2.2.72', 'shadowrocket'),
+        (policy, 'Shadowrocket/2.2.72', 'shadowrocket-config'),
+        (collection, 'curl', 'raw'),
+    ):
+        status, headers, body = request_response(port, path, agent)
+        assert (status, headers.get('x-subscription-source'), body) == (200, PRIMARY_SOURCE, BODIES[variant]), variant
+        assert all(headers.get(name.lower()) == value for name, value in RESPONSE_HEADERS[variant].items())
+
+    status, headers, body = request_response(port, collection, 'FlClash/0.9.1', headers={
+        'X-Fleet-Snapshot-Scope': 'policy',
+        'X-Fleet-Snapshot-Asset': 'shadowrocket-config.conf',
+        'X-Fleet-Snapshot-Role': 'fallback',
+    })
+    assert status == 200 and body == BODIES['clash']
+    assert headers.get('x-subscription-source') == PRIMARY_SOURCE
+    assert 'x-subscription-fallback' not in headers
+    assert 'private' in headers['cache-control'] and 'no-store' in headers['cache-control']
+    assert headers['cdn-cache-control'] == 'no-store'
+    etag = RESPONSE_HEADERS['clash']['ETag']
+    for request_tag in (etag, etag.removeprefix('W/'), '"a-different-entry", ' + etag, '*'):
+        status, headers, body = request_response(port, collection, 'FlClash/0.9.1',
+                                                 headers={'If-None-Match': request_tag})
+        assert (status, headers.get('x-subscription-source'), body) == (304, PRIMARY_SOURCE, b'')
+        assert headers['etag'] == etag and 'no-store' in headers['cache-control']
+    assert primary_request(port, collection, 'FlClash/0.9.1', headers={'If-None-Match': '"a-different-entry"'}) == (
+        200, PRIMARY_SOURCE, BODIES['clash'])
+    assert primary_request(port, collection + '&only=jpself') == (200, None, b'filtered-origin')
+    assert primary_request(port, collection + '&target=Surge') == (200, None, b'dynamic-origin')
+
+    current = root / 'epochs' / str(int(time.time()) // lkg.SLOT_SECONDS)
+    generation = current.resolve(strict=True)
+    metadata = generation / 'response-headers.json'
+    header_record = metadata.read_bytes()
+    try:
+        metadata.unlink()
+        assert primary_request(port, collection) == (200, None, b'dynamic-origin')
+        MODE = 'failure'
+        assert request(port, collection) == (200, lkg.FALLBACK_SOURCE, BODIES['raw'])
+        MODE = 'ok'
+        metadata.write_text('{')
+        assert primary_request(port, collection) == (200, None, b'dynamic-origin')
+    finally:
+        MODE = 'ok'
+        metadata.write_bytes(header_record)
+    original_time = generation.stat()
+    try:
+        os.utime(generation, (original_time.st_atime, time.time() - 46 * 60))
+        assert primary_request(port, collection) == (200, None, b'dynamic-origin')
+        MODE = 'failure'
+        assert request(port, collection, headers={'X-Fleet-Snapshot-Role': 'primary'}) == (
+            200, lkg.FALLBACK_SOURCE, BODIES['raw'])
+    finally:
+        MODE = 'ok'
+        os.utime(generation, ns=(original_time.st_atime_ns, original_time.st_mtime_ns))
+
+    inactive_socket = fallback_socket.with_suffix('.inactive')
+    fallback_socket.rename(inactive_socket)
+    try:
+        assert primary_request(port, collection) == (200, None, b'dynamic-origin')
+    finally:
+        inactive_socket.rename(fallback_socket)
+
+    lkg.mark_degraded(root, (os.getuid(), os.getgid()))
+    try:
+        assert request(port, collection) == (200, lkg.FALLBACK_SOURCE, BODIES['raw'])
+        assert primary_request(port, collection) == (200, None, BODIES['raw'])
+    finally:
+        (root / 'degraded').unlink()
+
+    time_limited = dict(token_db['tokens'][0], expiresAt=int(time.time()) + 300)
+    database.write_text(json.dumps({**token_db, 'tokens': [time_limited, token_db['tokens'][1]]}))
+    try:
+        assert primary_request(port, collection) == (200, None, b'dynamic-origin')
+    finally:
+        database.write_text(json.dumps(token_db))
+
+    MODE = 'failure'
+    try:
+        assert primary_request(port, collection, 'Stash/3.6.0') == (200, PRIMARY_SOURCE, BODIES['stash-modern'])
+        assert primary_request(port, policy) == (200, PRIMARY_SOURCE, BODIES['shadowrocket-config'])
+        database.write_text(json.dumps({**token_db, 'tokens': token_db['tokens'][1:]}))
+        origin.revoked_tokens.add(TOKENS[lkg.COLLECTION])
+        for mode in ('failure', 'ok'):
+            MODE = mode
+            for request_tag in (etag, '*'):
+                status, headers, body = request_response(port, collection, 'FlClash/0.9.1',
+                                                         headers={'If-None-Match': request_tag})
+                assert status in (401, 404) and body in (b'', b'origin-auth'), (status, body)
+                assert 'x-subscription-source' not in headers and 'x-subscription-fallback' not in headers
+            assert primary_request(port, policy) == (200, PRIMARY_SOURCE, BODIES['shadowrocket-config'])
+    finally:
+        database.write_text(json.dumps(token_db))
+        origin.revoked_tokens.clear()
+        MODE = 'ok'
 
 
 @contextmanager
@@ -107,6 +229,7 @@ def main():
     global MODE
     with (tempfile.TemporaryDirectory(prefix='fleet-ci-seven-') as folder,
           http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin) as origin):
+        origin.revoked_tokens = set()
         thread = threading.Thread(target=origin.serve_forever, daemon=True)
         thread.start()
         try:
@@ -120,13 +243,16 @@ def main():
             ], 'collections': [{'name': collection_name}], 'files': [{'name': policy_name}]}
             database.write_text(json.dumps(token_db))
             owner = (os.getuid(), os.getgid())
-            lkg.publish(root, BODIES, TOKENS, owner)
+            lkg.publish(root, BODIES, TOKENS, owner, headers=RESPONSE_HEADERS)
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
                 with socket.socket() as tls_socket:
                     tls_socket.bind(('127.0.0.1', 0))
                     tls_port = tls_socket.getsockname()[1]
+                    with socket.socket() as primary_socket:
+                        primary_socket.bind(('127.0.0.1', 0))
+                        primary_port = primary_socket.getsockname()[1]
             upstream = '127.0.0.1:' + str(origin.server_port)
             config = Path(folder) / 'Caddyfile'
             extra_routes = [
@@ -145,8 +271,15 @@ def main():
                 'handle_errors 5xx {', ' route {', *seven_lkg_error_handler(root, fallback_socket),
                 '  handle {\n   respond "" {err.status_code}\n  }', ' }', '}', *extra_routes,
             ]
+            primary_routes = [
+                *seven_lkg_routes(root, upstream, primary=True, socket_path=fallback_socket),
+                'handle_errors 5xx {', ' route {',
+                *seven_lkg_error_handler(root, fallback_socket, primary=True, upstream=upstream),
+                '  handle {\n   respond "" {err.status_code}\n  }', ' }', '}', *extra_routes,
+            ]
             config.write_text('\n'.join(['{', ' admin off', ' auto_https disable_redirects', '}',
                                          f'http://127.0.0.1:{port} {{', *routes, '}',
+                                         f'http://127.0.0.1:{primary_port} {{', *primary_routes, '}',
                                          f'https://localhost:{tls_port} {{', f'tls {cert} {key}', *routes, '}\n']))
             collection = lkg.COLLECTION + '?token=' + TOKENS[lkg.COLLECTION]
             policy = lkg.POLICY + '?token=' + TOKENS[lkg.POLICY]
@@ -164,6 +297,7 @@ def main():
                     raise RuntimeError('Caddy fixture did not bind')
                 assert request(port, collection) == (200, None, b'dynamic-origin')
                 assert request(port, policy) == (200, None, b'dynamic-origin')
+                check_primary(primary_port, collection, policy, root, database, token_db, origin, fallback_socket)
 
                 def cached(path, agent, variant):
                     assert request(port, path, agent) == (200, 'seven-lkg-cache', BODIES[variant]), variant
@@ -224,7 +358,7 @@ def main():
                 cached(collection, 'FlClash/0.9.1', 'clash')
                 assert request(port, lkg.COLLECTION + '?token=' + WRONG) == (401, None, b'origin-auth')
                 assert request(port, collection + '&only=jpself') == (200, None, b'filtered-origin')
-                lkg.publish(root, BODIES, TOKENS, owner)
+                lkg.publish(root, BODIES, TOKENS, owner, headers=RESPONSE_HEADERS)
                 assert request(port, collection) == (200, None, b'dynamic-origin')
                 MODE = 'failure'
                 now = int(time.time()) // lkg.SLOT_SECONDS
@@ -232,10 +366,14 @@ def main():
                 assert request(port, collection)[0:2] == (503, None)
                 expired = measure_path()
                 assert expired['http_status'] == 503 and not expired['servable'], expired
-                lkg.publish(root, BODIES, TOKENS, owner)
+                MODE = 'ok'
+                assert primary_request(primary_port, collection) == (200, None, b'dynamic-origin')
+                lkg.publish(root, BODIES, TOKENS, owner, headers=RESPONSE_HEADERS)
                 origin.shutdown()
                 origin.server_close()
                 cached(collection, 'Stash/3.6.0', 'stash-modern')
+                assert primary_request(primary_port, collection, 'Stash/3.6.0') == (
+                    200, PRIMARY_SOURCE, BODIES['stash-modern'])
                 database.write_text(json.dumps({**token_db, 'tokens': token_db['tokens'][1:]}))
                 for agent in ('FlClash/0.9.1', 'Stash/3.6.0', 'Stash/3.4.0', 'Shadowrocket/2.2.72', 'curl'):
                     for headers in ({}, {'If-None-Match': '*'}):

@@ -116,6 +116,9 @@ class SubscriptionHealthTests(unittest.TestCase):
                                                  database=database)
                 self.assertEqual(run.call_count, 3)
                 self.assertEqual({call.args[1] for call in run.call_args_list[:2]}, {'caddy-origin', 'public'})
+                for call in run.call_args_list:
+                    self.assertEqual(call.kwargs['fallback_source'], seven_lkg.FALLBACK_SOURCE)
+                    self.assertEqual(call.kwargs['primary_source'], seven_lkg.PRIMARY_SOURCE)
                 self.assertEqual(log.call_args_list[0].args, ('seven-region-probe-batch',))
                 self.assertEqual(len(log.call_args_list[0].kwargs['observations']), 3)
                 extra = run.call_args
@@ -254,6 +257,58 @@ class VariantAndLkgTests(unittest.TestCase):
         self.assertTrue(row['servable'])
         self.assertFalse(row['passed'])
         self.assertEqual(captured, {})
+
+    def test_seven_static_primary_is_servable_without_being_harvested(self):
+        footer = ('\n200 0 0.01 0.02 0.03 0.04 0.05\t\t0123456789abcdef-hkg\tDynamic\t'
+                  + seven_lkg.PRIMARY_SOURCE).encode()
+        reply = subprocess.CompletedProcess([], 0, self.clash_yaml + footer)
+        digest, count = subscription_health.checked_variant(self.clash_yaml, 'clash', {})
+        for path in ('caddy-origin', 'public'):
+            with self.subTest(path=path), patch.object(subscription_health.subprocess, 'run', return_value=reply):
+                row, fresh = subscription_health.probe_profile(
+                    self.cfg['url'], path, 'us', 'batch', 'Fixture',
+                    lambda body: subscription_health.checked_variant(body, 'clash', {}),
+                    fallback_source=seven_lkg.FALLBACK_SOURCE, primary_source=seven_lkg.PRIMARY_SOURCE,
+                )
+                self.assertEqual((row['stage'], row['passed'], row['servable'], fresh),
+                                 ('static_primary', True, True, None))
+                self.assertEqual((row['primary_source'], row['profile_sha256'], row['nodes']),
+                                 (seven_lkg.PRIMARY_SOURCE, digest, count))
+                self.assertNotIn('fallback_source', row)
+                if path == 'public':
+                    self.assertEqual((row['cf_colo'], row['cf_cache_status']), ('HKG', 'DYNAMIC'))
+        captured = {}
+        with patch.object(subscription_health.subprocess, 'run', return_value=reply):
+            unopted = subscription_health.measure_variant(self.cfg, 'public', capture=captured)
+        self.assertEqual(unopted['stage'], 'unexpected_primary_scope')
+        self.assertEqual(captured, {})
+
+    def test_static_primary_markers_require_scope_and_valid_body(self):
+        seven = seven_lkg.PRIMARY_SOURCE
+        scope = seven_lkg.FALLBACK_SOURCE
+        cases = (
+            ('sub-store', scope, seven, '', seven, self.clash_yaml, 'unexpected_primary_scope'),
+            ('public', 'lkg-cache', seven, '', seven, self.clash_yaml, 'unexpected_primary_scope'),
+            ('public', scope, None, '', seven, self.clash_yaml, 'unexpected_primary_scope'),
+            ('caddy-origin', scope, seven, scope, seven, self.clash_yaml, 'conflicting_response_sources'),
+            ('public', scope, seven, '', 'unexpected-marker', self.clash_yaml, 'unknown_response_source'),
+            ('public', scope, seven, '', seven, b'bad', 'body_validation'),
+        )
+        for path, fallback, trusted, fallback_marker, primary, body, stage in cases:
+            with self.subTest(path=path, stage=stage):
+                footer = f'\n200 0 0.01 0.02 0.03 0.04 0.05\t{fallback_marker}\t\t\t{primary}'.encode()
+                reply = subprocess.CompletedProcess([], 0, body + footer)
+                url = 'http://127.0.0.1:3001/fixture' if path == 'sub-store' else self.cfg['url']
+                with patch.object(subscription_health.subprocess, 'run', return_value=reply):
+                    row, fresh = subscription_health.probe_profile(
+                        url, path, 'us', 'batch', 'Fixture',
+                        lambda data: subscription_health.checked_variant(data, 'clash', {}),
+                        fallback_source=fallback, primary_source=trusted,
+                    )
+                self.assertEqual((row['stage'], row['passed'], row['servable'], fresh),
+                                 (stage, False, False, None))
+                self.assertNotIn('profile_sha256', row)
+                self.assertNotIn('unexpected-marker', json.dumps(row))
 
     def test_seven_fallback_requires_valid_content_and_the_expected_scope(self):
         fixtures = [

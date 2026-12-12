@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import seven_lkg
 
 SOCKET = Path('/run/argosbx-seven-fallback/http.sock')
+PRIMARY_SOURCE = seven_lkg.PRIMARY_SOURCE
 DATABASE = Path('/var/lib/sub-store/sub-store.json')
 SCOPE = {'collection': (seven_lkg.COLLECTION, 'col', 'collections'),
          'policy': (seven_lkg.POLICY, 'file', 'files')}
@@ -19,6 +20,7 @@ ASSETS = {(seven_lkg.scope(spec[0]), spec[1]) for spec in seven_lkg.VARIANTS.val
 PLAIN_TOKEN = {'token', 'name', 'type', 'createdAt'}
 MAX_DATABASE = 16 * 1024 * 1024
 MAX_ASSET = 8 * 1024 * 1024
+PRIMARY_MAX_AGE = 45 * 60
 
 
 def identity(info):
@@ -48,7 +50,7 @@ def authorized(database, scope, token):
             and sum(row.get('name') == name for row in items) == 1)
 
 
-def response(cache, database, uri, scope, asset):
+def response(cache, database, uri, scope, asset, *, primary=False, headers_out=None):
     if (scope, asset) not in ASSETS or uri.path != SCOPE[scope][0] or len(uri.query) > 512:
         return 404, b''
     parameters = parse_qs(uri.query, keep_blank_values=True)
@@ -57,11 +59,14 @@ def response(cache, database, uri, scope, asset):
         return 404, b''
     token = tokens[0]
     try:
-        epoch = str(int(time.time()) // seven_lkg.SLOT_SECONDS)
+        now = int(time.time())
+        epoch = str(now // seven_lkg.SLOT_SECONDS)
         target = (cache / 'epochs' / epoch).readlink()
         if not re.fullmatch(r'\.\./gen-[A-Za-z0-9_-]+', str(target)):
             raise ValueError('invalid snapshot generation')
         generation = cache / target.name
+        if primary and ((cache / 'degraded').exists() or now - generation.stat().st_mtime >= PRIMARY_MAX_AGE):
+            return 503, b''
         asset_path = generation / scope / token / asset
         if asset_path.resolve() != asset_path:
             raise ValueError('invalid snapshot path')
@@ -69,6 +74,13 @@ def response(cache, database, uri, scope, asset):
             body = stream.read(MAX_ASSET + 1)
         if not body or len(body) > MAX_ASSET:
             raise ValueError('invalid subscription asset size')
+        if primary:
+            with (generation / seven_lkg.HEADERS_FILENAME).open('rb') as stream:
+                metadata = stream.read(seven_lkg.MAX_HEADERS_FILE + 1)
+            if len(metadata) > seven_lkg.MAX_HEADERS_FILE:
+                raise ValueError('subscription metadata is too large')
+            headers = seven_lkg.validate_snapshot_headers(json.loads(metadata))
+            variant = next(key for key, info in seven_lkg.VARIANTS.items() if info[1] == asset)
         # Read authorization last so concurrent snapshot rotation cannot reuse
         # permission obtained before a completed revocation.
         try:
@@ -76,7 +88,9 @@ def response(cache, database, uri, scope, asset):
                 return 404, b''
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return 503, b''
-    except (OSError, ValueError, RuntimeError):
+        if primary and headers_out is not None:
+            headers_out.update(headers[variant])
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         return 503, b''
     return 200, body
 
@@ -89,22 +103,36 @@ class Download(BaseHTTPRequestHandler):
     def do_GET(self):
         asset = self.headers.get('X-Fleet-Snapshot-Asset', '')
         scope = self.headers.get('X-Fleet-Snapshot-Scope', '')
+        primary = self.headers.get('X-Fleet-Snapshot-Role') == 'primary'
+        headers = {}
         try:
-            code, body = response(self.server.cache, self.server.database, urlsplit(self.path), scope, asset)
+            code, body = response(self.server.cache, self.server.database, urlsplit(self.path), scope, asset,
+                                  primary=primary, headers_out=headers)
         except ValueError:
             code, body = 404, b''
+        if primary and code == 200:
+            condition = self.headers.get('If-None-Match', '')
+            tag = headers.get('ETag', '').removeprefix('W/')
+            if condition.strip() == '*' or (tag and tag in re.findall(r'"[^"]*"', condition)):
+                code, body = 304, b''
         self.send_response(code)
         self.send_header('Cache-Control', 'private, no-store')
         self.send_header('CDN-Cache-Control', 'no-store')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        if code == 200:
+        if code in (200, 304):
             content = 'text/yaml' if asset.endswith('.yaml') else 'text/plain'
-            self.send_header('Content-Type', content + '; charset=utf-8')
+            headers.setdefault('Content-Type', content + '; charset=utf-8')
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.send_header('Profile-Update-Interval', '3')
             self.send_header('Vary', 'User-Agent, Accept-Encoding')
-            self.send_header('X-Subscription-Fallback', seven_lkg.FALLBACK_SOURCE)
-        self.send_header('Content-Length', str(len(body)))
+            if primary:
+                self.send_header('X-Subscription-Source', PRIMARY_SOURCE)
+            else:
+                self.send_header('X-Subscription-Fallback', seven_lkg.FALLBACK_SOURCE)
+        if code != 304:
+            self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         if body:
             self.wfile.write(body)

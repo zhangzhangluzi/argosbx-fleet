@@ -1,4 +1,5 @@
 """Private, expiring snapshots for the existing seven-region share routes."""
+import json
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,12 @@ TOKEN = r'[A-Za-z0-9_-]{16,128}'
 SLOT_SECONDS = 1000
 MAX_AGE = 2 * 60 * 60
 FALLBACK_SOURCE = 'seven-lkg-cache'
+PRIMARY_SOURCE = 'seven-static-primary'
+HEADER_NAMES = ('Content-Type', 'Content-Disposition', 'Profile-Title', 'Subscription-Userinfo',
+                'Profile-Web-Page-Url', 'Support-Url', 'ETag')
+HEADERS_FILENAME = 'response-headers.json'
+MAX_HEADER_VALUE = 2048
+MAX_HEADERS_FILE = 256 * 1024
 VARIANTS = {
     'clash': (COLLECTION, 'clash.yaml', 'ClashMeta', 'FlClash/0.9.1'),
     'stash-modern': (COLLECTION, 'stash-modern.yaml', 'Stash', 'Stash/3.6.0'),
@@ -23,6 +30,22 @@ VARIANTS = {
     'shadowrocket-config': (POLICY, 'shadowrocket-config.conf', '', 'Shadowrocket/2.2.72'),
     'raw': (COLLECTION, 'raw.txt', '', 'curl'),
 }
+
+
+def validate_response_headers(headers):
+    if not isinstance(headers, dict) or not headers.keys() <= set(HEADER_NAMES):
+        raise ValueError('invalid seven-region response header names')
+    for value in headers.values():
+        if (not isinstance(value, str) or len(value) > MAX_HEADER_VALUE
+                or not re.fullmatch(r'[\x20-\x7e\xa0-\xff]*', value)):
+            raise ValueError('invalid seven-region response header value')
+    return dict(headers)
+
+
+def validate_snapshot_headers(headers):
+    if not isinstance(headers, dict) or headers.keys() != VARIANTS.keys():
+        raise ValueError('incomplete seven-region response headers')
+    return {variant: validate_response_headers(values) for variant, values in headers.items()}
 
 
 def share_token(state, name, kind):
@@ -86,12 +109,14 @@ def mark_degraded(root, owner):
     atomic(root / 'degraded', b'degraded\n', 0o640, owner=owner)
 
 
-def publish(root, bodies, tokens, owner, now=None):
+def publish(root, bodies, tokens, owner, now=None, *, headers=None):
     root = Path(root)
     now = int(time.time()) if now is None else now
     if set(bodies) != VARIANTS.keys() or set(tokens) != {COLLECTION, POLICY} or any(
             not isinstance(token, str) or not re.fullmatch(TOKEN, token) for token in tokens.values()):
         raise ValueError('incomplete seven-region snapshot or invalid share token')
+    if headers is not None:
+        headers = validate_snapshot_headers(headers)
     directory(root, owner)
     epochs = root / 'epochs'
     directory(epochs, owner)
@@ -105,6 +130,9 @@ def publish(root, bodies, tokens, owner, now=None):
             auth = family / tokens[path]
             directory(auth, owner)
             atomic(auth / filename, body, 0o640, owner=owner)
+        if headers is not None:
+            document = json.dumps(headers, ensure_ascii=False, separators=(',', ':')) + '\n'
+            atomic(generation / HEADERS_FILENAME, document, 0o640, owner=owner)
     except BaseException:
         shutil.rmtree(generation)
         raise

@@ -1,4 +1,5 @@
 import contextlib
+from email.message import Message
 import io
 import json
 import sys
@@ -6,7 +7,7 @@ import tempfile
 import unittest
 from urllib.parse import quote, urlencode
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 import yaml
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -56,7 +57,39 @@ def matrix(size=15):
     return encoded
 
 
+def capture_metadata_fixture(*args, headers_out):
+    headers_out.update({variant: {'Content-Type': 'text/plain; charset=utf-8'} for variant in b.seven_lkg.VARIANTS})
+    return DEFAULT
+
+
 class RefreshTests(unittest.TestCase):
+    def test_fetch_records_only_safe_exact_headers(self):
+        reply = io.BytesIO(b'fixture body')
+        reply.headers = Message()
+        reply.headers['content-type'] = 'text/plain; charset=utf-8'
+        reply.headers['Profile-Title'] = 'base64:Zml4dHVyZQ=='
+        reply.headers['Content-Disposition'] = 'attachment; filename="caf\xe9.txt"'
+        reply.headers['ETag'] = 'W/"fixture"'
+        reply.headers['Set-Cookie'] = 'internal-value=private'
+        captured = {'Support-Url': 'stale-previous-capture'}
+        with patch.object(b, 'urlopen', return_value=reply):
+            self.assertEqual(b.fetch('fixture-token', headers_out=captured), b'fixture body')
+        self.assertEqual(captured, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Profile-Title': 'base64:Zml4dHVyZQ==',
+            'Content-Disposition': 'attachment; filename="caf\xe9.txt"',
+            'ETag': 'W/"fixture"',
+        })
+        for values in (['invalid\r\nvalue'], ['duplicate', 'duplicate'], ['v' * 2049]):
+            with self.subTest(count=len(values)):
+                reply = io.BytesIO(b'fixture body')
+                reply.headers = Message()
+                for value in values:
+                    reply.headers['Profile-Title'] = value
+                with patch.object(b, 'urlopen', return_value=reply), self.assertRaises(ValueError):
+                    b.fetch('fixture-token', headers_out=captured)
+                self.assertEqual(captured['Profile-Title'], 'base64:Zml4dHVyZQ==')
+
     def test_fixed_reference_warns_only_on_new_low_and_reports_recovery(self):
         first, second = b.REGIONS[:2]
         with tempfile.TemporaryDirectory() as folder, patch.object(b, 'log') as log:
@@ -194,7 +227,8 @@ class RefreshTests(unittest.TestCase):
             owner = (root.stat().st_uid, root.stat().st_gid)
             with (contextlib.redirect_stdout(io.StringIO()),
                   patch.object(b, 'fetch', return_value=bodies['clash']),
-                  patch.object(b, 'capture_variants', return_value=(bodies, tokens)) as capture):
+                  patch.object(b, 'capture_variants', return_value=(bodies, tokens),
+                               side_effect=capture_metadata_fixture) as capture):
                 b.refresh(state, history, cache=cache, owner=owner)
                 old_state = history.read_bytes()
                 old_generation = sorted(p.readlink() for p in (cache / 'epochs').iterdir())
@@ -204,7 +238,7 @@ class RefreshTests(unittest.TestCase):
                 self.assertTrue((cache / 'degraded').exists())
                 self.assertEqual(history.read_bytes(), old_state)
                 self.assertEqual(sorted(p.readlink() for p in (cache / 'epochs').iterdir()), old_generation)
-                capture.side_effect = None
+                capture.side_effect = capture_metadata_fixture
                 b.refresh(state, history, cache=cache, owner=owner)
                 self.assertFalse((cache / 'degraded').exists())
 
@@ -220,7 +254,8 @@ class RefreshTests(unittest.TestCase):
             owner = (root.stat().st_uid, root.stat().st_gid)
 
             with (patch.object(b, 'fetch', return_value=bodies['clash']),
-                  patch.object(b, 'capture_variants', return_value=(mismatch, tokens)) as capture):
+                  patch.object(b, 'capture_variants', return_value=(mismatch, tokens),
+                               side_effect=capture_metadata_fixture) as capture):
                 self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (15, 15))
                 self.assertTrue(history.is_file())
                 self.assertEqual(b.seven_lkg.snapshot_status(cache), {'available': False})
@@ -352,12 +387,16 @@ class RefreshTests(unittest.TestCase):
             ]}))
             owner = (root.stat().st_uid, root.stat().st_gid)
 
-            def fetch(_token, *, target='ClashMeta', agent='', base=b.BASE):
+            def fetch(_token, *, target='ClashMeta', agent='', base=b.BASE, headers_out=None):
                 variant = next(name for name, (path, _, mode, ua) in b.seven_lkg.VARIANTS.items()
                                if mode == target and base == b.ORIGIN + path
                                and (target != 'Stash' or agent == ua))
                 if variant == absent:
                     raise TimeoutError
+                if headers_out is not None:
+                    headers_out['Content-Type'] = 'text/plain; charset=utf-8'
+                    if variant != 'shadowrocket-config':
+                        headers_out['Profile-Title'] = f'fixture title {variant}'
                 return bodies[variant]
 
             absent = None
@@ -365,6 +404,15 @@ class RefreshTests(unittest.TestCase):
                 for size in (15, 11, 8, 5, 3):
                     bodies = matrix(size)
                     self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (size, size))
+                current = cache / 'epochs' / str(int(b.time.time()) // b.seven_lkg.SLOT_SECONDS)
+                recorded_headers = json.loads((current / b.seven_lkg.HEADERS_FILENAME).read_text())
+                self.assertEqual(set(recorded_headers), set(bodies))
+                for variant, data in recorded_headers.items():
+                    self.assertEqual(data['Content-Type'], 'text/plain; charset=utf-8')
+                    if variant == 'shadowrocket-config':
+                        self.assertNotIn('Profile-Title', data)
+                    else:
+                        self.assertEqual(data['Profile-Title'], f'fixture title {variant}')
                 observed = json.loads(history.with_suffix('.p1.json').read_text())
                 self.assertTrue(observed['published'])
                 self.assertEqual(observed['reference']['counts']['clash'][b.JAPAN], 15)

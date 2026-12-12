@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 import ad_rules
 import ad_setup
 import country_routes
+from native_ad_toggle import check_ad_toggle
 
 subprocess.run(['systemd-analyze', 'verify', *[str(ROOT/'systemd'/name) for name in ad_setup.UNITS]],
                check=True, capture_output=True)
@@ -26,6 +27,7 @@ with tempfile.TemporaryDirectory(prefix='fleet-native-ad-') as directory:
                'pixel.facebook.com\nanalytics.tiktok.com\napi.appsflyersdk.com\n' + '\n'.join(ad_rules.EXTRA_ADS) + '\n')
     snapshot = ad_rules.compile_snapshot('1'*40, domains, compiler)
     assert snapshot['domain_count'] == len(domains.splitlines())
+    check_ad_toggle(compiler, root, snapshot)
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0))
         port = probe.getsockname()[1]
@@ -76,4 +78,5 @@ http://127.0.0.1:PORT {
     finally:
         proc.terminate()
         proc.wait(timeout=10)
-print(json.dumps({'systemd_units': 'validated', 'compiler': 'validated', 'caddy_routes': 'validated'}))
+print(json.dumps({'systemd_units': 'validated', 'compiler': 'validated', 'ad_toggle': 'validated',
+                  'caddy_routes': 'validated'}))

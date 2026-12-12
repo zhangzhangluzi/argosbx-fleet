@@ -248,6 +248,12 @@ def capture_variants(body, state, token, expected):
     }
     try:
         checked_variant(body, 'clash', {})
+        _, clash_nodes, clash_groups = profile(body)
+        legacy_expected = {
+            region: sum(legacy_stash_supported(clash_nodes[name])
+                        for name in members_of(region, clash_groups, clash_nodes))
+            for region in expected
+        }
     except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         raise RefreshError('invalid-variant', variant='clash', error_type=type(error).__name__) from None
 
@@ -268,7 +274,8 @@ def capture_variants(body, state, token, expected):
                 counts = policy_counts(data)
             else:
                 counts = uri_counts(data)
-            for region, count in expected.items():
+            reference_counts = legacy_expected if variant == 'stash-legacy' else expected
+            for region, count in reference_counts.items():
                 seen = counts.get(region, 0)
                 if not seen or 2 * seen <= count:
                     raise RefreshError('incomplete-variant-region', region=region, before=count, after=seen)

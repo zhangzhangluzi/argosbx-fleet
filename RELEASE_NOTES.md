@@ -1,3 +1,9 @@
+# ArgoSBX Fleet v1.2.78
+
+国内规则发布保留以前下发的文件，并在暂存前检查未完成的发布事务。七地区快照按旧版 Stash 支持的节点计算校验基准。VLESS URI 比较覆盖认证与传输字段。
+
+广告日更拦住会影响 Lark 的名单候选。原生回归覆盖去广告的开启、关闭和再次开启。
+
 # ArgoSBX Fleet v1.2.77
 
 Lark 日本工作区、登录和静态资源的直连规则写入 FlClash、Stash 和 Shadowrocket 完整配置生成。FlClash 和 Stash 为这些域名使用现有国内 DNS。回归测试验证广告规则刷新保留 Lark 分流及 Google Play 的规则顺序。

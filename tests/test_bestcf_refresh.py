@@ -32,6 +32,7 @@ def matrix(size=15):
         name = prefix + 'sample'
         value['proxies'][index] = {'name': name, 'server': 'node.invalid', 'port': 443,
                                    'type': 'vless', 'network': 'ws', 'tls': True,
+                                   'uuid': 'fixture-id',
                                    'ws-opts': {'path': '/example', 'headers': {'Host': 'front.invalid'}}}
         value['proxy-groups'][index]['proxies'] = [name]
     value.update(rules=['MATCH,DIRECT'], **{'rule-providers': {'国内域名': {'type': 'http'}}})
@@ -47,7 +48,7 @@ def matrix(size=15):
             ws = node['ws-opts']
             query = urlencode({'host': ws['headers']['Host'], 'path': ws['path'], 'type': 'ws',
                                'sni': node.get('servername', ''), 'security': 'tls'})
-            lines.append(f"vless://fixture@{node['server']}:{node['port']}?{query}#{quote(name)}")
+            lines.append(f"vless://{quote(node['uuid'], safe='')}@{node['server']}:{node['port']}?{query}#{quote(name)}")
         encoded[variant] = '\n'.join(lines).encode()
     groups = '\n'.join(g['name'] + ' = select, ' + ', '.join(g['proxies']) for g in value['proxy-groups'])
     policy = f'[General]\n\n[Proxy Group]\n{groups}\n[Rule]\nDOMAIN-SET,x,DIRECT\nGEOIP,CN,DIRECT\nFINAL,日常线路\n'
@@ -185,6 +186,57 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(comparisons['stash-legacy'][b.JAPAN]['missing'], 0)
         self.assertEqual(comparisons['stash-legacy'][b.JAPAN]['expected'], 1)
         self.assertEqual(comparisons['stash-modern'][b.JAPAN]['expected'], 3)
+
+    def test_capture_compares_legacy_stash_against_compatible_nodes(self):
+        bodies = matrix(3)
+        region = b.REGIONS[0]
+        clash, nodes, groups = b.profile(bodies['clash'])
+        original = nodes[groups[region]['proxies'][0]]
+        additions = [{**original, 'name': 'HK-xhttp', 'network': 'xhttp'},
+                     {**original, 'name': 'HK-encrypted', 'encryption': 'mlkem768x25519plus'}]
+        clash['proxies'].extend(additions)
+        groups[region]['proxies'].extend(node['name'] for node in additions)
+        population = {area: len(group['proxies']) for area, group in groups.items()}
+        tokens = {'tokens': [{'name': 'external-seven-shadowrocket-config', 'type': 'file',
+                              'token': 'synthetic-policy-fixture'}]}
+        variants = {key: b.seven_lkg.VARIANTS[key] for key in ('clash', 'stash-legacy')}
+        with (patch.object(b.seven_lkg, 'VARIANTS', variants),
+              patch.object(b, 'fetch', return_value=bodies['stash-legacy']) as fetch):
+            captured, _ = b.capture_variants(yaml.safe_dump(clash).encode(), tokens, 'fixture', population)
+            self.assertEqual(captured['stash-legacy'], bodies['stash-legacy'])
+            additions[0]['network'] = 'ws'
+            del additions[1]['encryption']
+            with self.assertRaisesRegex(b.RefreshError, 'incomplete-variant-region'):
+                b.capture_variants(yaml.safe_dump(clash).encode(), tokens, 'fixture', population)
+            emptied, _, region_groups = b.profile(bodies['stash-legacy'])
+            region_groups[region]['proxies'].clear()
+            fetch.return_value = yaml.safe_dump(emptied).encode()
+            with self.assertRaisesRegex(b.RefreshError, 'invalid-variant'):
+                b.capture_variants(yaml.safe_dump(clash).encode(), tokens, 'fixture', population)
+
+    def test_vless_uri_compares_auth_and_reality_with_normalized_defaults(self):
+        _, nodes, groups = b.profile(matrix(3)['clash'])
+        region = b.REGIONS[0]
+        name = groups[region]['proxies'][0]
+        uuid = 'abcdef12-0000-4000-8000-000000000000'
+        nodes[name].update(uuid=uuid, network='tcp', servername='front.invalid', flow='xtls-rprx-vision',
+                           **{'reality-opts': {'public-key': 'fixture-key', 'short-id': '00ab'}})
+        query = {'type': 'tcp', 'security': 'reality', 'sni': 'front.invalid', 'pbk': 'fixture-key',
+                 'sid': '00AB', 'flow': 'xtls-rprx-vision', 'encryption': 'none'}
+
+        def compare(credential, fields):
+            uri = f'vless://{credential}@node.invalid:443?{urlencode(fields)}#{quote(name)}'
+            return b.compare_formats(nodes, groups, {'shadowrocket': uri.encode()})['shadowrocket'][region]
+
+        encoded_uuid = '%41' + uuid[1:].upper()
+        baseline = compare(encoded_uuid, query)
+        self.assertEqual((baseline['endpoints_checked'], baseline['endpoint_changes']), (1, 0))
+        self.assertEqual(compare('fixture-other-id', query)['endpoint_changes'], 1)
+        for key, value in [('pbk', 'other-key'), ('sid', '00cd'), ('flow', ''), ('encryption', 'other-encryption')]:
+            with self.subTest(field=key):
+                change = compare(encoded_uuid, {**query, key: value})
+                self.assertEqual((change['endpoints_checked'], change['endpoint_changes']), (1, 1))
+                self.assertTrue(all(isinstance(item, int) for item in change.values()))
 
     def test_fixed_reference_records_decline_while_existing_publication_continues(self):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:

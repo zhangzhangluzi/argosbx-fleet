@@ -51,6 +51,7 @@ def error_detail(error):
             result.update(reason='douyin-resource-blocked', host=message[len(prefix):])
         for start, reason in (('广告名单变动超过', 'upstream-change-limit'),
                               ('广告名单缺少', 'missing-ad-sample'),
+                              (ad_rules.LARK_BLOCKED, 'lark-resource-blocked'),
                               ('MRS 类型或条目数', 'mrs-validation'),
                               ('广告快照的 MRS 文件校验失败', 'mrs-validation'),
                               ('Caddy 返回的广告 MRS 校验失败', 'mrs-validation'),

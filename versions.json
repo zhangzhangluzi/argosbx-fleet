@@ -1,5 +1,5 @@
 {
-  "version": "v1.2.77",
+  "version": "v1.2.78",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"
@@ -10,7 +10,7 @@
     "cloudflared": "2026.12.0",
     "sub-store": "2.44.34",
     "caddy": "2.11.9",
-    "node": "24.22.3"
+    "node": "24.24.0"
   },
   "updates_proxy_binaries": false
 }

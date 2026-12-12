@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 import re
 import struct
 import subprocess
@@ -62,7 +61,7 @@ class GeoRulesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 geo_rules.validate_chinamax(bad)
 
-    def test_store_assets_prunes_stale_and_rejects_mismatch(self):
+    def test_store_assets_preserves_prior_digests_and_rejects_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             old_names = []
@@ -70,20 +69,38 @@ class GeoRulesTests(unittest.TestCase):
                 name = f'cn-domain-{idx:064x}.mrs'
                 old = root / name
                 old.write_bytes(b'old')
-                os.utime(old, (1000 + idx, 1000 + idx))
                 old_names.append(old)
             written = geo_rules.store_assets(self.snapshot, self.blobs, root=root)
             active = root / written['cn-domain']
             self.assertTrue(active.exists())
             self.assertEqual(active.stat().st_mode & 0o777, 0o644)
             remaining = [p for p in root.iterdir() if p.name.startswith('cn-domain-')]
-            self.assertEqual(len(remaining), geo_rules.KEEP_REVISIONS)
-            self.assertIn(active, remaining)
-            self.assertFalse(old_names[0].exists())
+            self.assertCountEqual(remaining, [active, *old_names])
+            self.assertTrue(all(path.read_bytes() == b'old' for path in old_names))
 
             bad_blobs = dict(self.blobs, chinamax=b'tampered')
             with self.assertRaises(ValueError):
                 geo_rules.store_assets(self.snapshot, bad_blobs, root=root)
+
+    def test_pending_delivery_leaves_rule_assets_and_routes_untouched(self):
+        previous = copy.deepcopy(self.snapshot)
+        previous['cn-domain']['sha256'] = '0' * 64
+        active = {'content': json.dumps({'snapshot': previous})}
+        settings = {'backend_url': self.config['subscription']['backend_url']}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = root / 'geo-delivery-journal.json'
+            journal.write_text('{}')
+            with patch.object(ad_delivery, 'CONFIG', root / 'ad-publisher.json'), \
+                    patch.object(ad_delivery, 'get', return_value=active), \
+                    patch.object(geo_rules, 'fetch', return_value=(self.snapshot, self.blobs)), \
+                    patch.object(geo_rules, 'store_assets') as store, \
+                    patch.object(country_routes, 'stage_geo') as stage:
+                with self.assertRaisesRegex(ValueError, '未完成发布事务'):
+                    geo_rules.refresh_if_configured(settings)
+            store.assert_not_called()
+            stage.assert_not_called()
+            self.assertEqual(journal.read_text(), '{}')
 
     def test_rewrite_providers_and_shadowrocket_chinamax(self):
         profile = {

@@ -1,7 +1,8 @@
 """Compare the parts of the existing seven-region formats that preserve node identity."""
 from collections import Counter
 import ipaddress
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import UUID
 
 
 def host(value):
@@ -12,17 +13,28 @@ def host(value):
         return value.casefold().rstrip('.')
 
 
+def vless_id(value):
+    value = str(value or '')
+    try:
+        return str(UUID(value))
+    except ValueError:
+        return value
+
+
 def vless_endpoint(node):
     if node.get('type') != 'vless':
         return None
     transport = node.get('network') or 'tcp'
     ws = node.get('ws-opts') or {}
     headers = {k.casefold(): v for k, v in (ws.get('headers') or {}).items()} if transport == 'ws' else {}
+    reality = node.get('reality-opts') or {}
     return (host(node.get('server')), int(node.get('port') or 0), transport,
-            'reality' if node.get('reality-opts') else 'tls' if node.get('tls') else 'none',
+            'reality' if reality else 'tls' if node.get('tls') else 'none',
             host(node.get('servername') or node.get('sni')), host(headers.get('host')),
             (ws.get('path') or '/') if transport == 'ws' else '',
-            node.get('dialer-proxy') or node.get('underlying-proxy') or '')
+            node.get('dialer-proxy') or node.get('underlying-proxy') or '',
+            vless_id(node.get('uuid')), node.get('flow') or '', node.get('encryption') or 'none',
+            reality.get('public-key') or '', str(reality.get('short-id') or '').casefold())
 
 
 def uri_endpoint(value):
@@ -30,13 +42,16 @@ def uri_endpoint(value):
     if uri.scheme != 'vless':
         return None
     options = parse_qs(uri.query, keep_blank_values=True)
-    fields = ('type', 'security', 'sni', 'host', 'path', 'chain')
+    fields = ('type', 'security', 'sni', 'host', 'path', 'chain', 'flow', 'encryption', 'pbk', 'sid')
     if any(len(options.get(key, ())) > 1 for key in fields):
         raise ValueError('ambiguous VLESS transport')
-    transport, security, sni, ws_host, path, chain = (options.get(key, [''])[0] for key in fields)
+    transport, security, sni, ws_host, path, chain, flow, encryption, public_key, short_id = (
+        options.get(key, [''])[0] for key in fields)
     transport = transport or 'tcp'
     return (host(uri.hostname), uri.port or 0, transport, security or 'none', host(sni),
-            host(ws_host) if transport == 'ws' else '', (path or '/') if transport == 'ws' else '', chain)
+            host(ws_host) if transport == 'ws' else '', (path or '/') if transport == 'ws' else '', chain,
+            vless_id(unquote(uri.username or '')), flow, encryption or 'none',
+            public_key if security == 'reality' else '', short_id.casefold() if security == 'reality' else '')
 
 
 def yaml_endpoint(node):

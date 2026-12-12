@@ -104,6 +104,8 @@ class AdMonitorTests(unittest.TestCase):
         host = ad_rules.HONGGUO_PLAYBACK_SAMPLES[0]
         self.assertEqual(ad_monitor.error_detail(ValueError('广告名单覆盖红果播放域名：' + host))['reason'],
                          'playback-blocked')
+        self.assertEqual(ad_monitor.error_detail(ValueError(ad_rules.LARK_BLOCKED + 'jp.larksuite.com')),
+                         {'type': 'ValueError', 'reason': 'lark-resource-blocked'})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             status, lock = root / 'status.json', root / 'lock'

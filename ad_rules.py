@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 
+from dns_policy import LARK_DOC_SUFFIXES, LARK_LOGIN_HOSTS
 from storage import save
 
 
@@ -57,6 +58,7 @@ DOUYIN_RESOURCE_SAMPLES = (
     'i.snssdk.com',
     'bds.snssdk.com',
 )
+LARK_BLOCKED = '广告名单覆盖 Lark 业务域名：'
 BLOCK_SAMPLES = ('ms.applovin.com', 'probe.r.applovin.com', 'googleads.g.doubleclick.net',
                  'www.google-analytics.com', 'pixel.facebook.com', 'analytics.tiktok.com',
                  'api.appsflyersdk.com', *EXTRA_ADS)
@@ -181,6 +183,15 @@ def matches(host, entries):
     return host in entries or any('.' + '.'.join(labels[i:]) in entries for i in range(len(labels)-1))
 
 
+def check_lark_domains(entries):
+    for host in LARK_LOGIN_HOSTS:
+        if matches(host, entries):
+            raise ValueError(LARK_BLOCKED + host)
+    for suffix in LARK_DOC_SUFFIXES:
+        if matches(suffix, entries) or any(entry.endswith('.' + suffix) for entry in entries):
+            raise ValueError(LARK_BLOCKED + suffix)
+
+
 def compile_snapshot(revision, domains, mihomo):
     # Convert the same normalized exact and suffix rules exported to Shadowrocket.
     with tempfile.TemporaryDirectory(prefix='argosbx-ad-') as directory:
@@ -202,6 +213,7 @@ def build_entries(domains_text):
 def refresh(previous, mihomo):
     revision, text = upstream_domains()
     entries = build_entries(text)
+    check_lark_domains(entries)
     if not all(matches(host, entries) for host in BLOCK_SAMPLES):
         raise ValueError('广告名单缺少关键拦截样本，保留当前版本')
     old = set(previous['domains'].splitlines())
@@ -224,6 +236,7 @@ def validate(snapshot, *, check_exclusions=True):
             or sha(domains.encode()) != snapshot['domains_sha256']):
         raise ValueError('广告快照的文本名单校验失败')
     if check_exclusions:
+        check_lark_domains(entries)
         for host in HONGGUO_PLAYBACK_SAMPLES:
             if matches(host, entries):
                 raise ValueError('广告名单覆盖红果播放域名：' + host)

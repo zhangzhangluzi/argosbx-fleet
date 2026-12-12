@@ -17,7 +17,6 @@ MAX_BYTES = 4 * 1024 * 1024
 DECOMPRESS_LIMIT = 8 * 1024 * 1024
 STATE_FILE = 'fleet-geo-state'
 GEO_ROOT = Path('/srv/argosbx/geo-rules')
-KEEP_REVISIONS = 3
 UPSTREAM = {
     'cn-domain': 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs',
     'cn-ip': 'https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs',
@@ -123,6 +122,7 @@ def fetch(node=None, fetcher=ad_rules.get):
 
 
 def store_assets(snapshot, blobs, root=None):
+    # Previously delivered profiles and fallback snapshots can still reference older digests.
     validate_snapshot(snapshot)
     root = Path(GEO_ROOT if root is None else root)
     root.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -138,12 +138,6 @@ def store_assets(snapshot, blobs, root=None):
         if not path.exists():
             atomic(path, body, 0o644)
         written[kind] = name
-        prefix = kind + '-'
-        existing = sorted((p for p in root.iterdir() if p.is_file() and p.name.startswith(prefix)),
-                          key=lambda p: p.stat().st_mtime, reverse=True)
-        for stale in existing[KEEP_REVISIONS:]:
-            if stale.name != name:
-                stale.unlink(missing_ok=True)
     return written
 
 
@@ -219,17 +213,17 @@ def refresh_if_configured(settings, verify_only=False):
         check_assets(asset_cfg, snapshot)
         return {'configured': True, 'verified': True, 'changed': False,
                 'counts': {k: v['count'] for k, v in snapshot.items()}}
-    store_assets(snapshot, blobs)
-    country_routes.stage_geo()
-    try:
-        country_routes.geo_finish(restore=False)
-    except Exception:
-        country_routes.geo_finish(restore=True)
-        raise
-    check_assets(asset_cfg, snapshot)
     journal = ad_delivery.CONFIG.with_name('geo-delivery-journal.json')
     pub = publication.begin(journal, api, ad_delivery.digest)
     try:
+        store_assets(snapshot, blobs)
+        country_routes.stage_geo()
+        try:
+            country_routes.geo_finish(restore=False)
+        except Exception:
+            country_routes.geo_finish(restore=True)
+            raise
+        check_assets(asset_cfg, snapshot)
         items = []
         for scope in ad_delivery.aggregates(settings):
             prefix = scope['prefix']

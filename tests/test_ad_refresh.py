@@ -145,6 +145,37 @@ class AdRefreshTests(unittest.TestCase):
                 ad_rules.snapshot('1' * 40, domain + '\n', ad_rules.MRS_MAGIC)
         ad_rules.snapshot('1' * 40, 'v11-reading-ad.qznovelvod.com\n', ad_rules.MRS_MAGIC)
 
+    def test_snapshot_protects_lark_direct_routes_without_blocking_unrelated_entries(self):
+        for domain in ('login.larksuite.com', 'accounts-jp.larksuite.com', 'accounts.larksuite.com',
+                       '.larksuite.com', '.larksuitecdn.com', 'static.larksuitecdn.com',
+                       '.tenant.jp.larksuite.com', 'jp.larksuite.com'):
+            with self.subTest(domain=domain), self.assertRaisesRegex(ValueError, ad_rules.LARK_BLOCKED):
+                ad_rules.snapshot('1' * 40, domain + '\n', ad_rules.MRS_MAGIC)
+        ad_rules.snapshot('1' * 40, 'telemetry.larksuite.com\nnotlarksuitecdn.com\n', ad_rules.MRS_MAGIC)
+
+    def test_legacy_lark_pollution_can_be_read_but_only_clean_upstream_can_replace_it(self):
+        clean = ('.applovin.com\n.doubleclick.net\n.google-analytics.com\n'
+                 'pixel.facebook.com\nanalytics.tiktok.com\napi.appsflyersdk.com\n')
+        polluted = clean + '.larksuitecdn.com\n'
+        legacy_domains = polluted + '\n'.join(ad_rules.EXTRA_ADS) + '\n'
+        with patch.object(ad_rules, 'check_lark_domains'):
+            legacy = ad_rules.snapshot('1' * 40, legacy_domains, ad_rules.MRS_MAGIC)
+        state = json.dumps({'snapshot': legacy, 'console_routes': ad_delivery.console_routes()})
+        self.assertEqual(ad_delivery.read_state(state, check_exclusions=False)['snapshot'], legacy)
+        with self.assertRaisesRegex(ValueError, ad_rules.LARK_BLOCKED):
+            ad_delivery.read_state(state)
+
+        with patch.object(ad_rules, 'upstream_domains', return_value=('2' * 40, polluted)), \
+                patch.object(ad_rules, 'compile_snapshot') as compile_rules:
+            with self.assertRaisesRegex(ValueError, ad_rules.LARK_BLOCKED):
+                ad_rules.refresh(legacy, 'mihomo')
+            compile_rules.assert_not_called()
+        with patch.object(ad_rules, 'upstream_domains', return_value=('2' * 40, clean)), \
+                patch.object(ad_rules, 'compile_snapshot',
+                             side_effect=lambda rev, domains, _: ad_rules.snapshot(rev, domains, ad_rules.MRS_MAGIC)):
+            refreshed = ad_rules.refresh(legacy, 'mihomo')
+        self.assertNotIn('.larksuitecdn.com', refreshed['domains'].splitlines())
+
     def test_failed_readback_restores_both_scopes_and_active_state(self):
         api = {'subscription': {'backend_url': 'http://127.0.0.1:3001/fixture'}}
         names = [prefix + fmt for prefix in ad_delivery.PREFIXES for fmt in ad_delivery.FORMATS]

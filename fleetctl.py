@@ -86,7 +86,7 @@ PREFERRED = 'remote/var/lib/argosbx-seven-preferred/japan.json'
 
 def _collect_backup(root='/', now=None):
     """Executed on the coordinator over SSH stdin. Never archive slot aliases or token paths."""
-    import io, json, re, tarfile, time
+    import gzip, io, json, re, tarfile, time
     from pathlib import Path
     import seven_lkg
 
@@ -152,7 +152,7 @@ def _collect_backup(root='/', now=None):
         raise ValueError('coordinator database changed during backup')
     files['remote/manifest.json'] = json.dumps(metadata).encode()
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+    with gzip.GzipFile(fileobj=buf, mode='wb', mtime=0) as stream, tarfile.open(fileobj=stream, mode='w') as tar:
         for name, body in sorted(files.items()):
             info = tarfile.TarInfo(name)
             info.mode, info.size = 0o600, len(body)
@@ -267,17 +267,88 @@ def verify_backup(backup_file, passphrase_file):
     return {**report, 'verified': True, 'format': 'v2', 'integrity_verified': True, 'coverage': coverage}
 
 
+def _send_backup_part(stamp, offset, window):
+    """Run on the coordinator. Never leave a plaintext export on the remote disk."""
+    import hashlib, sys, time
+    stamp = stamp or int(time.time())
+    payload = _collect_backup(now=stamp)
+    digest = hashlib.sha256(payload).hexdigest()
+    stream = sys.stdout.buffer
+    stream.write(f'{stamp} {len(payload)} {digest} {offset}\n'.encode('ascii'))
+    stream.flush()
+    end = min(len(payload), offset + window)
+    for i in range(offset, end, 4096):
+        stream.write(payload[i:min(i + 4096, end)])
+        stream.flush()
+        time.sleep(.02)
+
+
+def _transfer_backup(config):
+    """Only this read-only collector may be retried, never a remote change."""
+    import inspect, time
+    from lease import ensure_owned, reachable_ssh_args, ssh_candidates
+    coord = config['coordinator']
+    primary = reachable_ssh_args(config, coord)
+    prefix = ("import sys\nsys.path.insert(0, '/opt/argosbx-fleet/current')\n" +
+              inspect.getsource(_collect_backup) + '\n')
+
+    def download(route, code, timeout):
+        ensure_owned()
+        try:
+            return subprocess.check_output(route + ['python3 -B -'], input=(prefix + code).encode(),
+                                           stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 255:
+                return None
+            raise ValueError('协调机备份采集失败，已停止') from None
+
+    data = download(primary, 'sys.stdout.buffer.write(_collect_backup())\n', 30)
+    if data is not None:
+        return data
+    routes = [r for r in ssh_candidates(config, coord) if r != primary] + [primary]
+    deadline = time.monotonic() + 180
+    identity = None
+    received = bytearray()
+    window = 128 * 1024
+    failures = 0
+    while True:
+        left = deadline - time.monotonic()
+        if left < 2 or failures >= 4:
+            raise RuntimeError('备份传输中断，未替换已有备份')
+        offset = len(received)
+        stamp = identity[0] if identity else 0
+        code = inspect.getsource(_send_backup_part) + f'\n_send_backup_part({stamp}, {offset}, {window})\n'
+        packet = download(routes[0], code, min(left, 20))
+        if packet is None:
+            failures += 1
+            routes = routes[1:] + routes[:1]
+            continue
+        header, sep, block = packet.partition(b'\n')
+        if not sep or not re.fullmatch(rb'[0-9]{1,12} [0-9]{1,10} [0-9a-f]{64} [0-9]{1,10}', header):
+            raise ValueError('备份分段头无效')
+        created, total, digest, start = header.split()
+        current = (int(created), int(total), digest)
+        if identity is not None and current != identity:
+            raise ValueError('回传期间备份内容发生变化，拒绝合并')
+        identity = current
+        if (not 0 < identity[1] <= 128 * 1024 * 1024 or int(start) != offset or not block
+                or len(block) != min(window, identity[1] - offset)):
+            raise ValueError('备份分段长度或偏移无效')
+        received.extend(block)
+        if len(received) == identity[1]:
+            if hashlib.sha256(received).hexdigest().encode('ascii') != digest:
+                raise ValueError('备份回传完整摘要不匹配')
+            ensure_owned()
+            return bytes(received)
+
+
 def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5):
-    import inspect, tempfile, time
-    from lease import reachable_ssh_args
+    import tempfile, time
     key = resolve_passphrase_file(config, passphrase_file)
     coord = config['coordinator']
-    ssh = reachable_ssh_args(config, coord)
-    collect_script = ("import sys\nsys.path.insert(0, '/opt/argosbx-fleet/current')\n" +
-                      inspect.getsource(_collect_backup) +
-                      "\ntry: sys.stdout.buffer.write(_collect_backup())\n"
-                      "except Exception: raise SystemExit('Fleet backup collection failed')\n")
-    remote_gz = subprocess.check_output(ssh + ['python3 -B -'], input=collect_script.encode(), timeout=60)
+    remote_gz = _transfer_backup(config)
     out_dir = STATE / 'backups'
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = Path(backup_file).expanduser() if backup_file else (out_dir / f"fleet-backup-{time.strftime('%Y%m%d-%H%M%SZ', time.gmtime())}.tar.gz.enc")

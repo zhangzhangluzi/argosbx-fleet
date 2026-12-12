@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -64,3 +65,38 @@ class Generations(unittest.TestCase):
         with self.assertRaises(ValueError):
             u.sync(self.src,self.dst)
         self.assertEqual(u.load(self.dst)[0]['batch'],'a'*32)
+
+    def test_stop_hook_does_not_read_successful_or_unspecified_unit(self):
+        with patch.object(u, 'status') as read, patch.dict(os.environ, {}, clear=True):
+            u.check_failed_unit(self.dst)
+            os.environ['SERVICE_RESULT'] = 'success'
+            u.check_failed_unit(self.dst)
+            read.assert_not_called()
+
+    def test_failed_probe_warns_only_when_unavailable_or_due_and_never_refreshes(self):
+        expires = (self.now + u.MAX_AGE) // u.SLOT * u.SLOT
+        active = (self.dst / 'active').readlink()
+        for result, remaining in [('exit-code', 1800), ('timeout', 1799), ('signal', 0)]:
+            with self.subTest(result=result), patch.dict(os.environ, SERVICE_RESULT=result), \
+                    patch('time.time', return_value=expires-remaining), patch('builtins.print') as log:
+                u.check_failed_unit(self.dst)
+                if remaining >= 1800:
+                    log.assert_not_called()
+                else:
+                    log.assert_called_once()
+                    row = json.loads(log.call_args.args[0])
+                    self.assertEqual(row['event'], 'unified-fallback-expiry')
+                    self.assertEqual(row['remaining_seconds'], remaining)
+                    self.assertEqual(row['available'], remaining > 0)
+                    self.assertNotIn('clash.yaml', str(row))
+                self.assertEqual((self.dst / 'active').readlink(), active)
+                self.assertEqual(u.load(self.dst)[0]['created'], self.now)
+
+    def test_stop_hook_missing_generation_and_ignored_hook_failure(self):
+        unit = Path(u.__file__).parent / 'systemd/argosbx-subscription-health.service'
+        self.assertIn('ExecStopPost=+-/usr/bin/python3 -B /opt/argosbx-fleet/current/unified_lkg.py',
+                      unit.read_text().splitlines())
+        with patch.dict(os.environ, SERVICE_RESULT='exit-code'), patch('builtins.print') as log:
+            u.check_failed_unit(self.work/'missing')
+        self.assertEqual(json.loads(log.call_args.args[0]),
+                         {'event': 'unified-fallback-expiry', 'level': 'warning', 'available': False})

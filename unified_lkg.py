@@ -144,9 +144,7 @@ def sync(src, dest):
     src, dest = Path(src), Path(dest)
     skipped = {'synced': 0, 'files': []}
     if dest == PUBLIC:
-        previous = status(dest)
-        if previous.get('remaining_seconds', 0) < 1800:
-            print(json.dumps({'event': 'unified-fallback-expiry', 'level': 'warning', **previous}), flush=True)
+        warn_expiry(dest)
     if not (src / 'active').is_symlink():
         return skipped
     dest.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -181,3 +179,21 @@ def status(root=PUBLIC):
                 'batch': data['batch'], 'files': len(files)}
     except (OSError, ValueError, KeyError, TypeError):
         return {'available': False}
+
+
+def warn_expiry(root):
+    current = status(root)
+    if not current['available'] or current['remaining_seconds'] < 1800:
+        print(json.dumps({'event': 'unified-fallback-expiry', 'level': 'warning', **current}), flush=True)
+
+
+def check_failed_unit(root=PUBLIC):
+    # ExecStartPost is skipped when the probe fails. This hook only observes
+    # the existing public generation and never publishes a staged candidate.
+    result = os.environ.get('SERVICE_RESULT')
+    if result and result != 'success':
+        warn_expiry(root)
+
+
+if __name__ == '__main__':
+    check_failed_unit()

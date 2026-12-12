@@ -73,3 +73,33 @@ class BridgeTests(unittest.TestCase):
     def test_private_permissions(self):
         self.db.chmod(0o644)
         self.assertIsNone(b.authorize('collection',self.ids['collection'],self.db))
+
+    def test_limit_only_new_bridge_socket_before_connect(self):
+        with patch.object(b.socket, "socket") as create:
+            sock = create.return_value
+            self.assertIs(b._connect(self.cfg["peer_ip"], 9), sock)
+            create.assert_called_once_with(b.socket.AF_INET, b.socket.SOCK_STREAM)
+            self.assertEqual([c[0] for c in sock.method_calls], ["settimeout","setsockopt","connect"])
+            sock.setsockopt.assert_called_once_with(b.socket.IPPROTO_TCP, b.socket.TCP_MAXSEG, 1200)
+            sock.connect.assert_called_once_with(("192.0.2.6",8443))
+            sock.connect.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                b._connect(self.cfg["peer_ip"], 1)
+            sock.close.assert_called_once()
+
+    def test_bound_bundle_retry_only_on_transport_error(self):
+        for failures, pid, count, err in [
+            ([TimeoutError(), {"accepted":True}], 90, 2, None),
+            ([ConnectionResetError(), TimeoutError()], 90, 2, TimeoutError),
+            ([TimeoutError()], 91, 1, ValueError),
+            ([ValueError()], 90, 1, ValueError),
+        ]:
+            with patch.object(b, "send", side_effect=failures) as send, patch.object(
+                    b, "protected", return_value=pid), patch.object(b.time,"sleep"):
+                if err:
+                    with self.assertRaises(err):
+                        b._send_bundle(self.cfg, b"packet", 90)
+                else:
+                    self.assertTrue(b._send_bundle(self.cfg,b"packet",90)["accepted"])
+                self.assertEqual(send.call_count, count)
+                self.assertTrue(all(c.args==(self.cfg,"bundle",b"packet") for c in send.call_args_list))

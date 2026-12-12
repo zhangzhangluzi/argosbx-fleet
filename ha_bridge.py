@@ -84,6 +84,20 @@ def validate(cfg, uri, stamp, nonce, signature, body, now):
     return action,key
 
 
+def _connect(address, timeout):
+    # Only the signed primary -> standby requests. A larger SYN MSS stalled
+    # mid-upload across an asymmetric path. Never change the host or VPN MTU.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1200)
+        sock.connect((str(ipaddress.IPv4Address(address)), 8443))
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 def send(cfg, action, body):
     expect(action in LIMITS and 0<len(body)<=LIMITS[action])
     target=cfg['peer']
@@ -95,8 +109,7 @@ def send(cfg, action, body):
     client=http.client.HTTPSConnection(target,8443,timeout=10 if action in ('deny','check') else 50)
     try:
         # Use a pinned address independently of both production DNS names.
-        client._create_connection=lambda _,timeout,*a,**k: socket.create_connection(
-            (str(ipaddress.IPv4Address(cfg['peer_ip'])),8443),timeout)
+        client._create_connection = lambda _, timeout, *a, **k: _connect(cfg['peer_ip'], timeout)
         client.request('POST',uri,body,{'Content-Type':'application/octet-stream',
             'X-Ti-Time':stamp,'X-Ti-Nonce':nonce,'X-Ti-Proof':sig})
         r=client.getresponse()
@@ -195,12 +208,24 @@ def protected():
     return pid
 
 
+def _send_bundle(cfg, packet, source):
+    # A duplicate immutable generation is safe, including after a lost ACK.
+    # Re-sign on the fresh connection. Do not retry a rejection or an auth change.
+    try:
+        return send(cfg, 'bundle', packet)
+    except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+        print('Snapshot transport interrupted. Retrying once.', file=sys.stderr, flush=True)
+    time.sleep(1)
+    expect(protected() == source)
+    return send(cfg, 'bundle', packet)
+
+
 def publish(cfg):
     import ha_payload,ha_certs
     source=protected()
     packet=ha_payload.build(cfg)
     expect(protected()==source)
-    answer=send(cfg,'bundle',packet)
+    answer=_send_bundle(cfg,packet,source)
     hosts=[urlsplit(cfg[k]).hostname for k in ('public_url','backend_url')]
     certs=ha_certs.read_pair(hosts)
     sent=CONFIG/'last-certificate'

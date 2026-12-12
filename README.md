@@ -335,9 +335,9 @@ v1.2.23 的验证矩阵包含 Node.js 24.22.2 LTS 与 Sub-Store 2.44.2。现有�
 当整包 SSH 回传超时或连接中断时，backup 会通过原清单中的 SSH 路径重读同一时间基准的压缩包，每段 128 KiB。分段模式最长 180 秒，最多允许四次传输失败。协调机以相同时间参数重新采集文件，不在服务器留下临时明文包。每段校验完整摘要、采集时间、总长和偏移，最后重算整包 SHA256。期间如有内容变化，本次备份终止，待刷新完成后重新备份。写入、发布和密钥校验失败均不会触发该重试。
 在已有统一订阅监控的主机安装新版 argosbx-subscription-health.service 后执行 systemctl daemon-reload。失败退出钩子只读取已发布快照，过期、不可用或剩余不足 30 分钟会写入服务器日志，保留原检查结果。
 
-## v1.2.85 维护与验收
+## v1.2.86 维护与验收
 - 统一和国家订阅主机需同步包内 `systemd/argosbx-subscription-health.service`，保留已有定时器。启动前读取 Caddy 能实际打开的公开快照，写入本次调用的发布回执。上批校验成功但发布未完成时按失败间隔重验，重复执行不会给旧内容延期。七地区在原文件系统一次交换整个 epochs 目录，交换不受支持时保留旧版并报错。
 - 各机按需安装 `systemd/argosbx-resource-health.service` 和同名 timer 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 与 `systemctl enable --now argosbx-resource-health.timer`。每五分钟采集内存、PSI、OOM 和 CPU steal，告警只写 journal，不更改内核参数。回退旧包前先停用新增 timer、移除本次新增单元，恢复旧 subscription-health 单元并重新加载 systemd。
 - 在持有清单的管理机运行 `python3 paired_subscription_health.py servers.json --rounds 1 --all-formats --timeout 12`，用同一轮 ID 关联 Mac、公网、Caddy 与 Sub-Store。10 项含 3 个国家和 2 个原 Stash 下载入口，各项首测和重试独立保留。DNS 样本只反映探针当时的解析结果。
-- `python3 source_proof.py servers.json` 从已登记的外部主机重建导出摘要，在协调机以 substore 身份对照当前快照。加 `--record` 才写回验证时间。摘要不符、时间过旧均拒绝，未知的原始生成时间仍保留为未知。可选字段 `external_hosts.<id>.ssh.inspection_jump_server` 仅在巡检传输失败后生效，需事先授权独立来源，写操作沿用原路。
+- `python3 source_proof.py servers.json` 从已登记的外部主机重建导出摘要，在协调机以 substore 身份对照回环接口导出的 ClashMeta 节点，兼容 URI 与 YAML。导出前后核验受保护的来源对象，回执绑定原始内容。加 `--record` 才写回验证时间。摘要不符、时间过旧均拒绝，未知的原始生成时间仍保留为未知。可选字段 `external_hosts.<id>.ssh.inspection_jump_server` 仅在巡检传输失败后生效，需事先授权独立来源，写操作沿用原路。
 - 备份须分别检查 `archive_complete`、`rotation_eligible` 与原始快照时间。缺项或过期的归档不替换最后可用包。`python3 standby_bundle.py BACKUP --config servers.json --passphrase-file KEYFILE` 在回环地址验证临时 TLS、8 份统一及国家、6 份七地区、4 份静态资源和 2 份域名列表。加 `--send jp` 在已经安装同版本的日本备用机重复演练。仅传入重建的测试节点、合成授权和公开规则，原快照时间不改。该操作不证明真实证书或实时授权就绪，不会自动改 DNS。不可据此直接开放接管。

@@ -78,3 +78,52 @@ class ArchitectureTests(unittest.TestCase):
         for invalid in (None,'../other','us/../../other',''):
             with self.assertRaises(ValueError):
                 source_proof.verify_local({'observer':invalid})
+
+    def test_local_uri_receipt_requires_protected_object_and_rendered_content(self):
+        from unittest.mock import MagicMock
+        import time
+        uri='vless://synthetic@example.invalid:443#one'
+        nodes={'proxies':[{'name':'one','server':'example.invalid','port':443}]}
+        item={'name':'gcp-test','source':'local','enabled':True,'content':uri}
+        payload={'observer':'us','prefix':'/testing-only',
+                 'proofs':{'gcp-test':{'regenerated_at':int(time.time()),'sha256':source_proof.content_digest(nodes)}},
+                 'protected':{'gcp-test':hashlib.sha256(json.dumps(item,sort_keys=True).encode()).hexdigest()},
+                 'record':True}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=root/'db.json'
+            receipt=root/'verified-exports.json'
+            def db_write(obj):
+                db.write_text(json.dumps({'subs':[obj],'collections':[{'name':'all','subscriptions':['gcp-test']}]}))
+            db_write(item)
+            response=MagicMock(status=200)
+            response.read.return_value=json.dumps(nodes).encode()
+            with (patch.object(upstream_health,'STATE_DIR',root), patch.object(upstream_health,'DATABASE',db),
+                  patch.object(source_proof,'RECEIPTS',receipt),
+                  patch('urllib.request.build_opener') as build):
+                build.return_value.open.return_value.__enter__.return_value=response
+                self.assertEqual(source_proof.verify_local(payload),{'verified':1,'recorded':True})
+                url=build.return_value.open.call_args.args[0].full_url
+                self.assertEqual(url,'http://127.0.0.1:3001/testing-only/download/gcp-test?target=ClashMeta&noCache=true')
+                before=receipt.read_bytes()
+                self.assertIn(hashlib.sha256(uri.encode()).hexdigest(),before.decode())
+                self.assertNotIn('example.invalid',before.decode())
+                response.read.return_value=json.dumps(nodes).replace('443','444').encode()
+                with self.assertRaisesRegex(ValueError,'mismatch'):
+                    source_proof.verify_local(payload)
+                def changed(*args):
+                    db_write({**item,'content':uri+'-changed'})
+                    return json.dumps(nodes).encode()
+                response.read.side_effect=changed
+                with self.assertRaisesRegex(ValueError,'protected source changed'):
+                    source_proof.verify_local(payload)
+                self.assertEqual(receipt.read_bytes(),before)
+                build.reset_mock()
+                with self.assertRaises(ValueError):
+                    source_proof.verify_local(payload)
+                build.assert_not_called()
+
+    def test_renderer_refuses_injected_routes(self):
+        for prefix,name in (('//other.example','gcp'),('/testing-only','../gcp'),('/test?foo','ok')):
+            with self.assertRaises(ValueError):
+                source_proof.render(prefix,name,'invalid')

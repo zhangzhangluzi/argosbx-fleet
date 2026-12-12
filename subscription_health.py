@@ -22,9 +22,13 @@ INTERVAL = 1800
 MAX_BODY = 512 * 1024
 TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
 WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
-             '%{time_appconnect} %{time_starttransfer} %{time_total} %header{x-subscription-fallback}')
+             '%{time_appconnect} %{time_starttransfer} %{time_total}\t%header{x-subscription-fallback}'
+             '\t%header{cf-ray}\t%header{cf-cache-status}')
 BACKEND_PATH = re.compile(r'/[A-Za-z0-9_-]+/(?:api/file/clash|download/collection/all)\Z')
 FALLBACK_SOURCES = frozenset({'lkg-cache', 'seven-lkg-cache'})
+CF_RAY_COLO = re.compile(r'[0-9a-f]{16,32}-([A-Z]{3})\Z', re.IGNORECASE | re.ASCII)
+CF_CACHE_STATES = frozenset({'BYPASS', 'DYNAMIC', 'EXPIRED', 'HIT', 'MISS', 'REVALIDATED', 'STALE',
+                             'UPDATING', 'NONE', 'UNKNOWN', 'NONE/UNKNOWN'})
 
 
 def backend_url(url):
@@ -92,11 +96,18 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
         probe = subprocess.run(args, input=('url = '+json.dumps(url)+'\n').encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
-        status, verify, *times = summary.decode('ascii', errors='replace').split(maxsplit=len(TIMINGS) + 2)
-        source = times.pop().strip().casefold() if len(times) > len(TIMINGS) else ''
+        metrics, *headers = summary.decode('ascii', errors='replace').split('\t')
+        source, ray, cache_status = headers or ('', '', '')
+        source = source.strip().casefold()
+        status, verify, *times = metrics.split()
         timings = dict(zip(TIMINGS, map(float, times), strict=True))
         result.update(curl_exit=probe.returncode, http_status=int(status),
                       elapsed_ms={k: round(v*1000, 2) for k,v in timings.items()}, bytes=len(body))
+        if path == 'public':
+            if (colo := CF_RAY_COLO.fullmatch(ray)):
+                result['cf_colo'] = colo[1].upper()
+            if (cache_status := cache_status.upper()) in CF_CACHE_STATES:
+                result['cf_cache_status'] = cache_status
         if probe.returncode == 6:
             result['stage'] = 'dns'
         elif not timings['tcp'] and probe.returncode == 28 and not (local or timings['dns']):

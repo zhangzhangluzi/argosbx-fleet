@@ -57,6 +57,54 @@ def matrix(size=15):
 
 
 class RefreshTests(unittest.TestCase):
+    def test_fixed_reference_warns_only_on_new_low_and_reports_recovery(self):
+        first, second = b.REGIONS[:2]
+        with tempfile.TemporaryDirectory() as folder, patch.object(b, 'log') as log:
+            history = Path(folder) / 'last.json'
+            state = history.with_suffix('.p1.json')
+            reference = {'recorded_at': 100, 'version': 'fixture',
+                         'counts': {'clash': {first: 6, second: 9}}}
+            state.write_text(json.dumps({'schema': 1, 'reference': reference}))
+            samples = (
+                {first: 4, second: 8}, {first: 4}, {first: 5}, {first: 4}, {first: 3}, {},
+                {first: 6}, {first: 6}, {first: 5},
+            )
+            for index, counts in enumerate(samples, 1):
+                b.record_observation(history, f'batch-{index}', 100 + index, counts, {}, {}, None, False)
+
+            expected = [
+                ('seven-region-reference-drop', 'batch-1', {first, second}),
+                ('seven-region-reference-drop', 'batch-5', {first}),
+                ('seven-region-reference-recovered', 'batch-7', {first}),
+                ('seven-region-reference-drop', 'batch-9', {first}),
+            ]
+            events = [(call.args[0], call.kwargs['batch'], set(call.kwargs['formats']['clash']))
+                      for call in log.call_args_list if call.args[0].startswith('seven-region-reference-')]
+            self.assertEqual(events, expected)
+            self.assertEqual(sum(call.args[0] == 'seven-region-observation' for call in log.call_args_list),
+                             len(samples))
+            saved = json.loads(state.read_text())
+            self.assertEqual(saved['reference'], reference)
+            self.assertEqual(saved['latest_observed']['clash'][first]['alerted_low'], 5)
+            self.assertEqual(saved['latest_observed']['clash'][second]['observed'], 8)
+
+    def test_fixed_reference_uses_pre_upgrade_observation_without_repeating_alert(self):
+        region = b.REGIONS[0]
+        with tempfile.TemporaryDirectory() as folder, patch.object(b, 'log') as log:
+            history = Path(folder) / 'last.json'
+            state = history.with_suffix('.p1.json')
+            state.write_text(json.dumps({
+                'schema': 1, 'reference': {'recorded_at': 100, 'counts': {'clash': {region: 6}}},
+                'latest_observed': {'clash': {region: {'observed': 4, 'declines': 0, 'counted_at': 101}}},
+            }))
+            b.record_observation(history, 'reloaded', 102, {region: 4}, {}, {}, None, False)
+            b.record_observation(history, 'worse', 103, {region: 3}, {}, {}, None, False)
+            alerts = [call.kwargs['batch'] for call in log.call_args_list
+                      if call.args[0] == 'seven-region-reference-drop']
+            self.assertEqual(alerts, ['worse'])
+            saved = json.loads(state.read_text())
+            self.assertEqual(saved['latest_observed']['clash'][region]['alerted_low'], 3)
+
     def test_token_must_be_unique(self):
         good={'name':'external-seven','type':'col','token':'fixture'}
         self.assertEqual(b.token_for_collection({'tokens':[good]}),'fixture')
@@ -141,11 +189,11 @@ class RefreshTests(unittest.TestCase):
             state, history, cache = root / 'substore.json', root / 'last.json', root / 'cache'
             token = 'fixture-collection-token'
             state.write_text(json.dumps({'tokens': [{'name': 'external-seven', 'type': 'col', 'token': token}]}))
-            bodies = {name: name.encode() for name in b.seven_lkg.VARIANTS}
+            bodies = matrix()
             tokens = {b.seven_lkg.COLLECTION: token, b.seven_lkg.POLICY: 'fixture-policy-token'}
             owner = (root.stat().st_uid, root.stat().st_gid)
             with (contextlib.redirect_stdout(io.StringIO()),
-                  patch.object(b, 'fetch', return_value=yaml.safe_dump(seven_profile()).encode()),
+                  patch.object(b, 'fetch', return_value=bodies['clash']),
                   patch.object(b, 'capture_variants', return_value=(bodies, tokens)) as capture):
                 b.refresh(state, history, cache=cache, owner=owner)
                 old_state = history.read_bytes()
@@ -159,6 +207,62 @@ class RefreshTests(unittest.TestCase):
                 capture.side_effect = None
                 b.refresh(state, history, cache=cache, owner=owner)
                 self.assertFalse((cache / 'degraded').exists())
+
+    def test_mismatched_snapshot_is_withheld_without_disabling_dynamic_output(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as messages:
+            root = Path(folder)
+            state, history, cache = root / 'substore.json', root / 'last.json', root / 'cache'
+            token = 'fixture-collection-token'
+            state.write_text(json.dumps({'tokens': [{'name': 'external-seven', 'type': 'col', 'token': token}]}))
+            bodies = matrix()
+            mismatch = {**bodies, 'stash-modern': bodies['stash-modern'].replace(b'node.invalid', b'changed.invalid')}
+            tokens = {b.seven_lkg.COLLECTION: token, b.seven_lkg.POLICY: 'fixture-policy-token'}
+            owner = (root.stat().st_uid, root.stat().st_gid)
+
+            with (patch.object(b, 'fetch', return_value=bodies['clash']),
+                  patch.object(b, 'capture_variants', return_value=(mismatch, tokens)) as capture):
+                self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (15, 15))
+                self.assertTrue(history.is_file())
+                self.assertEqual(b.seven_lkg.snapshot_status(cache), {'available': False})
+
+                capture.return_value = bodies, tokens
+                b.refresh(state, history, cache=cache, owner=owner)
+                expected_slots = {path.name: path.readlink() for path in (cache / 'epochs').iterdir()}
+                expected_generations = set(cache.glob('gen-*'))
+                self.assertTrue(b.seven_lkg.snapshot_status(cache)['available'])
+
+                capture.return_value = mismatch, tokens
+                self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (15, 15))
+                capture.return_value = bodies, tokens
+                with patch.object(b, 'compare_formats', side_effect=RuntimeError):
+                    self.assertEqual(b.refresh(state, history, cache=cache, owner=owner), (15, 15))
+                self.assertEqual({path.name: path.readlink() for path in (cache / 'epochs').iterdir()}, expected_slots)
+                self.assertEqual(set(cache.glob('gen-*')), expected_generations)
+                self.assertFalse((cache / 'degraded').exists())
+                observation = json.loads(history.with_suffix('.p1.json').read_text())
+                self.assertFalse(observation['published'])
+                self.assertIsNone(observation['formats_consistent'])
+
+                b.refresh(state, history, cache=cache, owner=owner)
+                self.assertNotEqual(set(cache.glob('gen-*')), expected_generations)
+
+            events = [json.loads(line) for line in messages.getvalue().splitlines()]
+            self.assertEqual([row['reason'] for row in events if row['event'] == 'seven-region-snapshot-withheld'],
+                             ['format-mismatch', 'format-mismatch', 'comparison-incomplete'])
+            self.assertEqual([row['snapshot_variants'] for row in events if row['event'] == 'seven-region-healthy'],
+                             [0, 6, 0, 0, 6])
+
+    def test_format_comparison_requires_every_region_and_diff_field(self):
+        bodies = matrix()
+        _, nodes, groups = b.profile(bodies['clash'])
+        comparisons = b.compare_formats(nodes, groups, bodies)
+        self.assertIs(b.formats_consistency(comparisons), True)
+        self.assertIsNone(b.formats_consistency({**comparisons, 'raw': {}}))
+        self.assertIsNone(b.formats_consistency({name: rows for name, rows in comparisons.items() if name != 'raw'}))
+        comparisons['raw'][b.JAPAN]['endpoints_unchecked'] = None
+        self.assertIsNone(b.formats_consistency(comparisons))
+        del comparisons['raw'][b.JAPAN]['endpoints_unchecked']
+        self.assertIsNone(b.formats_consistency(comparisons))
 
     def test_format_comparison_uses_endpoints_and_only_known_legacy_filters(self):
         bodies = matrix(3)

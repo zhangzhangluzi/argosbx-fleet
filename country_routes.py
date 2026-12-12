@@ -2,6 +2,7 @@
 import hashlib,json,re,signal,os,subprocess,tempfile,time
 from pathlib import Path
 import seven_lkg
+import seven_fallback
 from storage import atomic,save
 
 COMPRESSION_JOURNAL=Path('/etc/argosbx-fleet/share-compression-journal.json')
@@ -355,9 +356,8 @@ def seven_lkg_routes(root, upstream='127.0.0.1:3001'):
     return lines
 
 
-def seven_lkg_error_handler(root):
-    # Files in the current slot are also the per-route authorization list.
-    # All paths, query shapes and asset names are selected by the handler above.
+def seven_lkg_error_handler(root, socket_path=seven_fallback.SOCKET):
+    # Slot presence selects a candidate. Only the private gateway may serve it.
     auth = str(root) + '/epochs/{fleet_seven_slot}/{http.vars.fleet_seven_scope}/{query.token}'
     asset = '{http.vars.fleet_seven_asset}'
     return [
@@ -370,22 +370,14 @@ def seven_lkg_error_handler(root):
         '   }',
         '  }',
         '  handle @fleet_seven_cached {',
-        f'   root * {auth}',
-        '   header {',
-        '    Cache-Control "private, no-store"',
-        '    Vary "User-Agent, Accept-Encoding"',
-        '    Referrer-Policy "no-referrer"',
-        '    X-Content-Type-Options "nosniff"',
-        '    Profile-Update-Interval 3',
-        '    X-Subscription-Fallback seven-lkg-cache',
-        '   }',
-        f'   @fleet_seven_yaml expression `{asset}.endsWith(".yaml")`',
-        f'   @fleet_seven_text expression `!{asset}.endsWith(".yaml")`',
-        '   header @fleet_seven_yaml Content-Type "text/yaml; charset=utf-8"',
-        '   header @fleet_seven_text Content-Type "text/plain; charset=utf-8"',
-        f'   rewrite * /{asset}',
-        '   file_server {',
-        '    status 200',
+        '   encode gzip',
+        f'   reverse_proxy {json.dumps("unix/" + str(socket_path))} {{',
+        '    header_up X-Fleet-Snapshot-Scope {http.vars.fleet_seven_scope}',
+        f'    header_up X-Fleet-Snapshot-Asset {asset}',
+        '    transport http {',
+        '     dial_timeout 1s',
+        '     response_header_timeout 2s',
+        '    }',
         '   }',
         '  }',
     ]
@@ -538,6 +530,8 @@ def stage_lkg(path=Path('/etc/caddy-sub/Caddyfile'), journal=LKG_JOURNAL, *, ena
     after = lkg_render(before, raw_path=lkg_raw_path(path), seven_root=seven_lkg.ROOT if enable_seven else None)
     if before == after:
         return {'changed': False}
+    if SEVEN_LKG_MARKER in after and not seven_fallback.SOCKET.is_socket():
+        raise ValueError('七地区回退授权服务尚未监听')
     with tempfile.NamedTemporaryFile(mode='w', suffix='.caddy', dir=path.parent) as candidate:
         candidate.write(after)
         candidate.flush()

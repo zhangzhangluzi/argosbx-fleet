@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import http.client
 import http.server
+import json
 import os
 from pathlib import Path
 import socket
@@ -16,6 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from country_routes import seven_lkg_error_handler, seven_lkg_routes
 import seven_lkg as lkg
+from seven_fallback import SnapshotServer
 from subscription_health import checked_variant, probe_profile
 
 CADDY = os.environ.get('FLEET_CADDY', '/usr/local/bin/caddy')
@@ -54,10 +56,10 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def request(port, path, agent='curl', method='GET'):
+def request(port, path, agent='curl', method='GET', headers=None):
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
     try:
-        conn.request(method, path, headers={'User-Agent': agent})
+        conn.request(method, path, headers={'User-Agent': agent, **(headers or {})})
         with conn.getresponse() as result:
             return result.status, result.getheader('X-Subscription-Fallback'), result.read()
     finally:
@@ -89,6 +91,18 @@ def caddy(config):
                 process.wait()
 
 
+@contextmanager
+def gateway(path, root, database):
+    with SnapshotServer(path, root, database) as service:
+        thread = threading.Thread(target=service.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            service.shutdown()
+            thread.join(timeout=5)
+
+
 def main():
     global MODE
     with (tempfile.TemporaryDirectory(prefix='fleet-ci-seven-') as folder,
@@ -97,6 +111,14 @@ def main():
         thread.start()
         try:
             root = Path(folder) / 'lkg'
+            database = Path(folder) / 'sub-store.json'
+            fallback_socket = Path(folder) / 'fallback.sock'
+            collection_name, policy_name = (path.rsplit('/', 1)[-1] for path in (lkg.COLLECTION, lkg.POLICY))
+            token_db = {'tokens': [
+                {'type': 'col', 'name': collection_name, 'token': TOKENS[lkg.COLLECTION]},
+                {'type': 'file', 'name': policy_name, 'token': TOKENS[lkg.POLICY]},
+            ], 'collections': [{'name': collection_name}], 'files': [{'name': policy_name}]}
+            database.write_text(json.dumps(token_db))
             owner = (os.getuid(), os.getgid())
             lkg.publish(root, BODIES, TOKENS, owner)
             with socket.socket() as sock:
@@ -120,7 +142,7 @@ def main():
                             '-out', str(cert), '-keyout', str(key)], check=True, capture_output=True, timeout=15)
             routes = [
                 *seven_lkg_routes(root, upstream),
-                'handle_errors 5xx {', ' route {', *seven_lkg_error_handler(root),
+                'handle_errors 5xx {', ' route {', *seven_lkg_error_handler(root, fallback_socket),
                 '  handle {\n   respond "" {err.status_code}\n  }', ' }', '}', *extra_routes,
             ]
             config.write_text('\n'.join(['{', ' admin off', ' auto_https disable_redirects', '}',
@@ -129,7 +151,7 @@ def main():
             collection = lkg.COLLECTION + '?token=' + TOKENS[lkg.COLLECTION]
             policy = lkg.POLICY + '?token=' + TOKENS[lkg.POLICY]
 
-            with caddy(config) as process:
+            with gateway(fallback_socket, root, database), caddy(config) as process:
                 for _ in range(100):
                     if process.poll() is not None:
                         raise RuntimeError('Caddy fixture exited')
@@ -214,6 +236,17 @@ def main():
                 origin.shutdown()
                 origin.server_close()
                 cached(collection, 'Stash/3.6.0', 'stash-modern')
+                database.write_text(json.dumps({**token_db, 'tokens': token_db['tokens'][1:]}))
+                for agent in ('FlClash/0.9.1', 'Stash/3.6.0', 'Stash/3.4.0', 'Shadowrocket/2.2.72', 'curl'):
+                    for headers in ({}, {'If-None-Match': '*'}):
+                        assert request(port, collection, agent, headers=headers) == (404, None, b'')
+                cached(policy, 'Shadowrocket/2.2.72', 'shadowrocket-config')
+                database.write_text(json.dumps({**token_db, 'tokens': [dict(token_db['tokens'][1], mode='count')]}))
+                assert request(port, policy) == (404, None, b'')
+                database.write_text('{')
+                assert request(port, policy) == (503, None, b'')
+                database.write_text(json.dumps(token_db))
+                cached(policy, 'Shadowrocket/2.2.72', 'shadowrocket-config')
                 print('PASS native seven-region fallback variants, authentication, expiry and recovery')
         finally:
             if thread.is_alive():

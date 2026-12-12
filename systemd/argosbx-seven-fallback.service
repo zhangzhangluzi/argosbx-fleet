@@ -1,0 +1,21 @@
+[Unit]
+Description=Authorized seven-region subscription fallback
+After=local-fs.target
+
+[Service]
+Type=simple
+User=substore
+Group=caddy-sub
+RuntimeDirectory=argosbx-seven-fallback
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/seven_fallback.py
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

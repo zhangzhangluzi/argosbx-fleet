@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bestcf_refresh
+import seven_lkg
 import subscription_health
 
 
@@ -71,6 +73,71 @@ class SubscriptionHealthTests(unittest.TestCase):
                     'http://127.0.0.1:3001/private/api/file/clash?fake=1'):
             with self.assertRaises(ValueError):
                 subscription_health.backend_url(url)
+
+    def test_public_observations_keep_only_normalized_cloudflare_metadata(self):
+        footer = b'\n522 0 0.01 0.02 0.03 0.04 0.05\t\t0123456789abcdef-hkg\tDynamic'
+        reply = subprocess.CompletedProcess([], 0, b'Cloudflare error' + footer)
+        with patch.object(subscription_health.subprocess, 'run', return_value=reply):
+            public = subscription_health.measure(self.config, 'public')
+            local = subscription_health.measure(self.config, 'caddy-origin')
+        self.assertEqual(public['stage'], 'http_status')
+        self.assertEqual((public['cf_colo'], public['cf_cache_status']), ('HKG', 'DYNAMIC'))
+        self.assertNotIn('0123456789abcdef', json.dumps(public))
+        self.assertNotIn('cf_colo', local)
+
+        footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05\t\tprivate-header\tprivate-cache-value'
+        reply = subprocess.CompletedProcess([], 0, b'subscription profile' + footer)
+        with patch.object(subscription_health.subprocess, 'run', return_value=reply):
+            row, body = subscription_health.probe_profile(self.config['url'], 'public', 'us', 'batch', 'Fixture',
+                                                         lambda data: ('digest', 1))
+        self.assertTrue(row['passed'])
+        self.assertEqual(body, b'subscription profile')
+        self.assertNotIn('cf_colo', row)
+        self.assertNotIn('cf_cache_status', row)
+        self.assertNotIn('private-header', json.dumps(row))
+
+    def test_seven_region_public_variants_rotate_without_changing_the_clash_pair(self):
+        alternatives = ['stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config', 'raw']
+        database = {'tokens': [{'name': 'external-seven-shadowrocket-config', 'type': 'file',
+                                'token': 'fixture-policy-token'}]}
+        source = {'path': 'sub-store', 'passed': True}
+
+        def probe(url, path, observer, batch, agent, validate, **kwargs):
+            return {'path': path, 'passed': True}, b'fixture'
+
+        with patch.object(bestcf_refresh, 'read_config', return_value=self.config), \
+                patch.object(bestcf_refresh, 'probe_profile', side_effect=probe) as run, \
+                patch.object(bestcf_refresh, 'log') as log:
+            for hour, variant in enumerate(alternatives):
+                run.reset_mock()
+                log.reset_mock()
+                with patch.object(bestcf_refresh.time, 'time', return_value=hour * 3600 + 60):
+                    bestcf_refresh.observe_paths('fixture.json', 'fixture-collection-token', 'batch', source,
+                                                 database=database)
+                self.assertEqual(run.call_count, 3)
+                self.assertEqual({call.args[1] for call in run.call_args_list[:2]}, {'caddy-origin', 'public'})
+                self.assertEqual(log.call_args_list[0].args, ('seven-region-probe-batch',))
+                self.assertEqual(len(log.call_args_list[0].kwargs['observations']), 3)
+                extra = run.call_args
+                path, _, target, agent = seven_lkg.VARIANTS[variant]
+                token = 'fixture-policy-token' if path == seven_lkg.POLICY else 'fixture-collection-token'
+                expected = 'https://subscription.example:8443' + path + '?token=' + token
+                if target:
+                    expected += '&target=' + target
+                self.assertEqual(extra.args[:5], (expected, 'public', 'us', 'batch', agent))
+                self.assertEqual(extra.kwargs['timeout'], 5)
+                self.assertEqual(log.call_args.args, ('seven-region-format-probe',))
+                self.assertEqual(log.call_args.kwargs['variant'], variant)
+                self.assertNotIn('fixture-policy-token', repr(log.call_args_list))
+                self.assertNotIn('fixture-collection-token', repr(log.call_args_list))
+
+            for now, previous, previous_passed in ((1800, 0, True), (3620, 3600, True), (3601, 0, False)):
+                run.reset_mock()
+                with patch.object(bestcf_refresh.time, 'time', return_value=now):
+                    bestcf_refresh.observe_paths('fixture.json', 'fixture-collection-token', 'batch',
+                                                 {**source, 'passed': previous_passed},
+                                                 database=database, previous_checked_at=previous)
+                self.assertEqual(run.call_count, 2)
 
 
 class VariantAndLkgTests(unittest.TestCase):
@@ -176,7 +243,7 @@ class VariantAndLkgTests(unittest.TestCase):
                 self.assertEqual((lkg_stage / 'stash-legacy.yaml').read_bytes(), prev_legacy)
 
     def test_static_fallback_is_never_captured_as_fresh(self):
-        footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05 lkg-cache'
+        footer = b'\n200 0 0.01 0.02 0.03 0.04 0.05\tlkg-cache\t\t'
         reply = subprocess.CompletedProcess([], 0, self.clash_yaml + footer, b'')
         captured = {}
         with patch.object(subscription_health.subprocess, 'run', return_value=reply):
@@ -200,7 +267,7 @@ class VariantAndLkgTests(unittest.TestCase):
         ]
         for marker, expected, status, curl_exit, body, stage, servable in fixtures:
             with self.subTest(marker=marker, status=status, stage=stage):
-                footer = f'\n{status} 0 0.01 0.02 0.03 0.04 0.05 {marker}'.encode()
+                footer = f'\n{status} 0 0.01 0.02 0.03 0.04 0.05\t{marker}\t\t'.encode()
                 reply = subprocess.CompletedProcess([], curl_exit, body + footer, b'')
                 with patch.object(subscription_health.subprocess, 'run', return_value=reply) as run:
                     result, fresh = subscription_health.probe_profile(

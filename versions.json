@@ -1,5 +1,5 @@
 {
-  "version": "v1.2.78",
+  "version": "v1.2.79",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"

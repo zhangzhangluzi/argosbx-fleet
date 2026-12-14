@@ -1,5 +1,4 @@
 """Remote applications must not fall through to foreign relays or remote DNS."""
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -17,10 +16,24 @@ class RemoteControlTests(unittest.TestCase):
         for name in ('UURemote', 'UURemoteDaemon', 'UURemoteServer', 'uuyc-cli',
                      'ToDesk.exe', 'ToDesk_Service', 'ToDesk_Session',
                      'SunloginClient', 'SunloginClient_Desktop', 'sunloginclient',
-                     'oray-sunloginservice'):
+                     'oray-sunloginservice', 'stars', 'Stars', 'stars.exe', 'STARS.EXE'):
             self.assertRegex(name, policy.REMOTE_CONTROL_PROCESS)
-        for name in ('curl', 'Safari', 'FlClashCore', 'not-ToDesk', 'remoteagent'):
-            self.assertIsNone(re.fullmatch(policy.REMOTE_CONTROL_PROCESS, name))
+        for name in ('curl', 'Safari', 'FlClashCore', 'not-ToDesk', 'remoteagent',
+                     'starship', 'StarsHelper', 'not-stars', 'starsXexe', 'stars.exe.bak'):
+            self.assertNotRegex(name, policy.REMOTE_CONTROL_PROCESS)
+
+    def test_clash_replaces_only_the_legacy_remote_rule_once(self):
+        base = yaml.safe_load((ROOT / 'templates/base-clash.yaml').read_text())
+        legacy = 'PROCESS-NAME-REGEX,(?i)^(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*$,DIRECT'
+        custom = 'PROCESS-NAME-REGEX,^example$,DIRECT'
+        base['rules'][:0] = [legacy, custom]
+        result = policy.harden_config(base, 'clash', hosts={})
+        rules = result['rules']
+        self.assertEqual([r for r in rules if r.startswith('PROCESS-NAME-REGEX,')],
+                         [policy.REMOTE_CONTROL_RULE, custom])
+        self.assertNotEqual(rules[2], legacy)
+        self.assertEqual(rules[2], 'PROCESS-NAME-REGEX,' + policy.REMOTE_CONTROL_PROCESS + ',DIRECT')
+        self.assertEqual(policy.harden_config(result, 'clash', hosts={}), result)
 
     def test_priority_and_dns_remain_consistent_and_idempotent(self):
         for client in ('clash', 'stash'):
@@ -36,10 +49,14 @@ class RemoteControlTests(unittest.TestCase):
                 if client == 'clash':
                     self.assertIn('+.'+domain, result['dns']['fake-ip-filter'])
             self.assertEqual(policy.harden_config(result, client, hosts={}), result)
-            self.assertEqual(policy.REMOTE_CONTROL_RULE in rules, client == 'clash')
+            process_rules = [r for r in rules if r.startswith('PROCESS-NAME-REGEX,')]
+            self.assertEqual(process_rules, [policy.REMOTE_CONTROL_RULE] if client == 'clash' else [])
             if client == 'clash':
                 self.assertEqual(rules[2], policy.REMOTE_CONTROL_RULE)
                 self.assertEqual(result['find-process-mode'], 'strict')
+            else:
+                self.assertNotIn('find-process-mode', result)
+                self.assertNotIn('tun', result)
             self.assertEqual(result['dns']['nameserver'],
                              [u+('#日常线路' if client == 'clash' else '') for u in policy.REMOTE])
             self.assertIn('DOMAIN-SUFFIX,chatgpt.com,AI线路', rules)
@@ -50,4 +67,6 @@ class RemoteControlTests(unittest.TestCase):
         for domain in policy.REMOTE_CONTROL_DOMAINS:
             self.assertIn('\nDOMAIN-SUFFIX,'+domain+',DIRECT\n', result)
         self.assertNotIn('PROCESS-NAME-REGEX', result)
+        self.assertNotIn('route-exclude-address', result)
+        self.assertNotIn('find-process-mode', result)
         self.assertEqual(policy.harden_shadowrocket(result, hosts={}), result)

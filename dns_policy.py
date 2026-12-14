@@ -53,7 +53,10 @@ REMOTE_CONTROL_DOMAINS = [
     'nrd-ugc.fp.ps.netease.com', 'todesk.com', 'oray.com', 'oray.net',
     'orayimg.com',
 ]
-REMOTE_CONTROL_PROCESS = r'(?i)^(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*$'
+STARS_CIDR = '192.168.188.0/24'
+_REMOTE_PREFIX = r'(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*'
+_LEGACY_REMOTE_RULE = 'PROCESS-NAME-REGEX,(?i)^' + _REMOTE_PREFIX + '$,DIRECT'
+REMOTE_CONTROL_PROCESS = r'(?i)^(' + _REMOTE_PREFIX + r'|stars([.]exe)?)$'
 REMOTE_CONTROL_RULE = 'PROCESS-NAME-REGEX,' + REMOTE_CONTROL_PROCESS + ',DIRECT'
 DNS_DOMAINS = ['doh.pub', 'dot.pub', 'dns.google',
                'cloudflare-dns.com', 'one.one.one.one', 'dns.quad9.net']
@@ -184,6 +187,19 @@ def update_profile_policy(config, client):
     return use_lark_docs(use_google_daily(config, client), client)
 
 
+def update_clash_remote_access(config):
+    """Upgrade the managed rule in place without re-rendering deployed profiles."""
+    rules = [r for r in config['rules'] if r not in (_LEGACY_REMOTE_RULE, REMOTE_CONTROL_RULE)]
+    # The DNS guard still wins. Only the stars daemon gets the new exception.
+    rules.insert(rules.index('DST-PORT,53,REJECT') + 1, REMOTE_CONTROL_RULE)
+    config['rules'] = rules
+    if config.get('find-process-mode') not in ('strict', 'always'):
+        config['find-process-mode'] = 'strict'
+    tun = config.setdefault('tun', {})
+    tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + [STARS_CIDR]))
+    return config
+
+
 def harden_config(original, client, hosts=None, tailscale=None):
     config = copy.deepcopy(original)
     config.setdefault('hosts', {}).update(host_map() if hosts is None else hosts)
@@ -197,12 +213,6 @@ def harden_config(original, client, hosts=None, tailscale=None):
     dns.pop('fallback', None)
     dns.pop('fallback-filter', None)
     if client == 'clash':
-        # Process rules follow the plaintext DNS guard and precede generic
-        # UDP and foreign-IP fallbacks for remote-control traffic.
-        config['rules'] = [r for r in config['rules'] if r != REMOTE_CONTROL_RULE]
-        config['rules'].insert(config['rules'].index('DST-PORT,53,REJECT') + 1, REMOTE_CONTROL_RULE)
-        if config.get('find-process-mode') not in ('strict', 'always'):
-            config['find-process-mode'] = 'strict'
         dns['nameserver'] = [u + '#日常线路' for u in REMOTE]
         dns['proxy-server-nameserver'] = [u + '#DIRECT' for u in BOOTSTRAP]
         from ech import PUBLIC_NAME, DNS
@@ -238,6 +248,8 @@ def harden_config(original, client, hosts=None, tailscale=None):
         dns['fake-ip-filter'] = list(dict.fromkeys(dns.get('fake-ip-filter', []) + [suffix]))
         if client == 'clash':
             tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + TAILSCALE_CIDRS))
+    if client == 'clash':
+        update_clash_remote_access(config)
     merge_lan_dns(dns)
     config['rules'] = prioritize_lan_direct(config['rules'])
     return update_profile_policy(config, client)

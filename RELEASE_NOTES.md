@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.95
+
+来源巡检在创建锁和私有状态文件前检查运行身份，防止手动验收破坏定时巡检权限。统一订阅增加 Clash 与 Stash 传输参数对照，核实 Shadowrocket 的 XHTTP 路径、Host、模式、SNI 和 TLS。保留既有链接、协议与分享授权。
+
 # ArgoSBX Fleet v1.2.94
 
 包含未单独发行的 v1.2.93 变更。兼容 Stash 的 sni 和 servername，拒绝冲突字段、错误主机和跳过证书验证。

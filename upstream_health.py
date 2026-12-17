@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import urllib.error
@@ -357,6 +358,12 @@ def run(instance, database=DATABASE, state_dir=STATE_DIR, now=None, checker=chec
         raise ValueError('invalid instance')
     now = time.time() if now is None else now
     state_dir = Path(state_dir)
+    # Both the lock and replacement JSON are private to the service user.
+    # Reject a root maintenance run before creating either file.
+    if state_dir == STATE_DIR and os.geteuid() == 0:
+        raise PermissionError('run the source check as substore')
+    if state_dir.exists() and state_dir.stat().st_uid != os.geteuid():
+        raise PermissionError('source state belongs to another user')
     path = state_dir / (instance + '.json')
     with lock(state_dir / (instance + '.lock')):
         previous = read_state(path)

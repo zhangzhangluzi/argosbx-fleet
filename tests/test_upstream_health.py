@@ -13,6 +13,17 @@ import upstream_health as health
 
 
 class UpstreamHealthTests(unittest.TestCase):
+    def test_wrong_writer_cannot_create_lock_or_private_state(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(health.os, 'geteuid', return_value=root.stat().st_uid + 1):
+                with self.assertRaises(PermissionError):
+                    health.run('us', state_dir=root)
+            self.assertEqual(list(root.iterdir()), [])
+        with patch.object(health.os, 'geteuid', return_value=0), self.assertRaises(PermissionError):
+            health.run('us', force=True)
+
     def database(self, root):
         path = root / 'sub-store.json'
         path.write_text(json.dumps({'subs': [

@@ -370,3 +370,6 @@ v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版
 恢复先用 fleetctl 验证 v3 完整性，在隔离目录读取 remote/nodes/{us,jp}。按原权限恢复 SSH 公钥和配置、证书与协议文件、隧道凭据及 systemd 配置，再核对原版程序和监听，恢复订阅和快照。不要覆盖较新的撤销账本或直接启用旧授权。恢复演练覆盖订阅与 TLS，节点材料检查文件和 JSON，不能替代空机启动实测。
 日本运行 delivery_drill.py，从标准输入读含 collection、policy、ads 的私有 JSON，按实时账本验证 7 个统一和国家入口、6 个七地区入口及 6 个规则资源，再模拟拒绝。无 DNS 写入。Stash 和 Shadowrocket 保持原地址，通过接管快照提供规则，仍受快照时限和授权约束。
 星空组网使用 starvpn.cn 后缀、国内解析及 5 条已解析中转 IPv4 单地址规则。发布时复核 free.sh.starvpn.cn 的 A 记录，移除已失效的单地址。192.168.188.0/24 由 LAN /16 直连覆盖，Clash 额外排除 TUN 路由。
+
+### 来源巡检权限
+美国机使用 `systemctl start argosbx-upstream-health@us.service` 触发巡检。需要强制采样时，运行 `runuser -u substore -- /usr/bin/python3 -B /opt/argosbx-fleet/current/upstream_health.py run us --force`。状态文件仅服务账号可读，使用 root 直接写生产状态会被拒绝。只读检查可用 `python3 -B /opt/argosbx-fleet/current/upstream_health.py status us`。

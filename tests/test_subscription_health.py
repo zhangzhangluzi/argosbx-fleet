@@ -201,6 +201,32 @@ class VariantAndLkgTests(unittest.TestCase):
         self.assertEqual(subscription_health.checked_variant(self.sr_config, 'shadowrocket-config', self.cfg['minimum_by_prefix'])[1], 8)
         self.assertEqual(subscription_health.checked_variant(b'trojan://pw@d.example:443#TW-1\n', 'shadowrocket-tw', {})[1], 1)
 
+    def test_xhttp_uri_projection(self):
+        node = dict(type='vless', network='xhttp', tls=True, servername='a.example')
+        node['xhttp-opts'] = dict(path='/test', host='a.example', mode='packet-up')
+        line = 'vless://id@a.example:443?type=xhttp&security=tls&sni=a.example&host=a.example&path=%2Ftest&mode=packet-up'
+        subscription_health._check_xhttp(node, line)
+        for bad in ('type=xhttp', 'security=tls', 'sni=a.example', 'host=a.example', 'path=%2Ftest', 'mode=packet-up'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                subscription_health._check_xhttp(node, line.replace(bad, bad + 'x'))
+        with self.assertRaises(ValueError):
+            subscription_health._check_xhttp(node, line + '&sni=a.example')
+
+    def test_unified_transport_drift(self):
+        matrix = self._matrix()
+        key = 'stash-modern.yaml'
+        for field, change in [('sni','wrong.invalid'), ('tls',True), ('network','ws'),
+                              ('xhttp-opts',{'path':'/other'}), ('skip-cert-verify',True)]:
+            obj = yaml.safe_load(matrix[key])
+            obj['proxies'][1][field] = change
+            changed = matrix[key].splitlines(keepends=True)[0] + yaml.safe_dump(obj).encode()
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'transport mismatch'):
+                subscription_health.validate_matrix(self.cfg, {**matrix, key:changed})
+        transport = subscription_health._transport
+        self.assertEqual(transport({'sni':'EXAMPLE.org'}), transport({'servername':'example.org'}))
+        with self.assertRaises(ValueError):
+            transport({'sni':'example.org', 'servername':'wrong.invalid'})
+
     def _matrix(self, retired=False):
         self.cfg['country_prefixes'] = {'jp': ['JP-', 'tokyo-'], 'us': ['US-'], 'tw': ['TW-']}
         self.cfg['minimum_by_prefix'].update({'TW-': 1, 'tokyo-': 1})

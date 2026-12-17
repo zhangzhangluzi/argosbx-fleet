@@ -473,6 +473,36 @@ def _policy_groups(body, nodes):
     return {k: v for k, v in groups.items() if k.startswith('地区-')}
 
 
+def _transport(node):
+    """Compare shared YAML transport fields without exposing endpoint data."""
+    sni = {host(node[k]) for k in ('sni', 'servername') if k in node}
+    if len(sni) > 1:
+        raise ValueError('conflicting TLS names')
+    opts = ('ws-opts', 'xhttp-opts', 'grpc-opts', 'reality-opts', 'flow', 'obfs',
+            'obfs-password', 'plugin', 'plugin-opts', 'cipher', 'alpn')
+    return (node.get('network') or 'tcp', node.get('tls', False), sni.pop() if sni else '',
+            node.get('skip-cert-verify', False), node.get('encryption') or 'none',
+            tuple(node.get(k) for k in opts))
+
+
+def _check_xhttp(node, line):
+    if node.get('type') != 'vless':
+        return
+    opts = node.get('xhttp-opts')
+    query = urllib.parse.parse_qs(urlsplit(line).query, keep_blank_values=True)
+    if not opts and 'xhttp' not in query.get('type', []):
+        return
+    if not isinstance(opts, dict) or node.get('network') != 'xhttp':
+        raise ValueError('XHTTP network mismatch')
+    expected = {'type': 'xhttp', 'sni': node.get('servername') or node.get('sni') or '',
+                'security': 'tls' if node.get('tls') else 'none',
+                'mode': opts.get('mode') or 'auto', 'host': opts.get('host') or '',
+                'path': opts.get('path') or '/'}
+    defaults = {'mode': 'auto', 'path': '/', 'security': 'none'}
+    if any(query.get(k, [defaults.get(k, '')]) != [v] for k, v in expected.items()):
+        raise ValueError('XHTTP URI mismatch')
+
+
 def validate_matrix(config, captured):
     """Verify membership across clients and exact country URI projections, including credentials."""
     mapping = config['country_prefixes']
@@ -504,6 +534,7 @@ def validate_matrix(config, captured):
     check_groups(_policy_groups(captured['shadowrocket-config.conf'], set(names)), set(names))
     wanted = set(names)
     endpoints = {name: uri_identity(line) for name, line in zip(names, lines)}
+    transports = {}
     compatible = {}
     for fmt in ('clash', 'stash-modern', 'stash-legacy'):
         if fmt.startswith('stash') and config.get('url'):
@@ -516,6 +547,12 @@ def validate_matrix(config, captured):
         check_groups(groups, wanted)
         if any(yaml_identity(node) != endpoints[n] for n, node in nodes.items()):
             raise ValueError('client endpoint mismatch')
+        if fmt == 'clash':
+            transports = {n: _transport(node) for n, node in nodes.items()}
+            for name, line in zip(names, lines):
+                _check_xhttp(nodes[name], line)
+        elif any(_transport(node) != transports[n] for n, node in nodes.items()):
+            raise ValueError('client transport mismatch')
         if fmt == 'stash-modern':
             compatible = {n: yaml_endpoint(node) for n, node in nodes.items() if legacy_stash_supported(node)}
             wanted = set(compatible)

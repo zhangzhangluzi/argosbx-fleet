@@ -1,4 +1,4 @@
-"""Build a private, non-routable recovery rehearsal from an explicitly selected Fleet v2 archive."""
+"""Build a private, non-routable recovery rehearsal from an explicitly selected Fleet v2/v3 archive."""
 import argparse
 import base64
 import gzip
@@ -13,7 +13,6 @@ import re
 import shlex
 import subprocess
 import sys
-import tarfile
 import tempfile
 from urllib.parse import urlencode, urlsplit
 
@@ -48,22 +47,13 @@ def _open(backup, passphrase_file):
     if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_BUNDLE:
         raise ValueError('invalid input archive')
     key = fleetctl.resolve_passphrase_file({}, passphrase_file)
-    encrypted = source.read_bytes()
-    stream = subprocess.run(['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
-                             '-pass', 'file:' + str(key)], input=encrypted, check=True,
-                            capture_output=True, timeout=60).stdout
-    with tarfile.open(fileobj=io.BytesIO(stream), mode='r:gz') as archive:
-        files = fleetctl._read_backup(archive)
-    integrity = json.loads(files.pop(fleetctl.BACKUP_INTEGRITY))
-    salt = bytes.fromhex(integrity['salt'])
-    expected = fleetctl._backup_integrity(files, key, salt)
-    if (len(salt) != 16 or integrity.get('schema') != 2 or integrity['sha256'] != expected['sha256']
-            or not hmac.compare_digest(integrity['hmac'], expected['hmac'])):
+    files, digest, schema = fleetctl._open_backup(source, key)
+    if schema is None:
         raise ValueError('unauthenticated archive')
     report = fleetctl._backup_recovery(files, fleetctl._backup_coverage(files))
     if not report['archive_complete']:
         raise ValueError('incomplete archive')
-    return files, _digest(encrypted)
+    return files, digest
 
 
 def _approved_feed(scope, url, settings):

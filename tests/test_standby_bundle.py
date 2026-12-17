@@ -39,9 +39,9 @@ class BundleTests(unittest.TestCase):
         self.key.write_bytes(b'fixture-passphrase')
         self.key.chmod(0o600)
 
-    def archive(self, corrupt=False):
+    def archive(self, corrupt=False, schema=2):
         files = dict(self.files)
-        files[b.fleetctl.BACKUP_INTEGRITY] = b._json(b.fleetctl._backup_integrity(files, self.key, b's'*16))
+        files[b.fleetctl.BACKUP_INTEGRITY] = b._json(b.fleetctl._backup_integrity(files, self.key, b's'*16, schema))
         if corrupt:
             files[b.fleetctl.PREFERRED] = b'{"schema":1,"rows":["changed"]}'
         payload = io.BytesIO()
@@ -54,7 +54,18 @@ class BundleTests(unittest.TestCase):
         path.write_bytes(subprocess.run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
                                          '-pass', 'file:' + str(self.key)], input=payload.getvalue(),
                                         check=True, capture_output=True).stdout)
+        if schema == 3:
+            path.write_bytes(b.fleetctl._seal_backup(path.read_bytes(), self.key))
         return path
+
+    def test_v3_uses_same_authenticated_reader(self):
+        archive = self.archive(schema=3)
+        files, digest = b._open(archive, self.key)
+        self.assertEqual(files, self.files)
+        self.assertEqual(digest, b._digest(archive.read_bytes()))
+        archive.write_bytes(archive.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError, 'authentication'):
+            b._open(archive, self.key)
 
     def test_local_encrypted_archive_drill_preserves_original_age_and_does_not_send(self):
         archive = self.archive()

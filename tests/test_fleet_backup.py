@@ -226,7 +226,7 @@ class BackupTests(unittest.TestCase):
                 self.assertTrue(out['verified'])
                 self.assertEqual(out['members'], 4)
                 self.assertTrue(out['integrity_verified'])
-                self.assertEqual(out['format'], 'v2')
+                self.assertEqual(out['format'], 'v3')
                 self.assertEqual(out['coverage']['seven'], 0)
                 self.assertFalse(out['archive_complete'])
                 self.assertIn('seven', out['coverage_issues'])
@@ -243,12 +243,34 @@ class BackupTests(unittest.TestCase):
                     fleetctl.verify_backup(backup_path, key)
                 os.chmod(key, 0o600)
 
-                # Tampered ciphertext fails verification.
-                data = bytearray(backup_path.read_bytes())
-                data[-1] ^= 0xFF
-                backup_path.write_bytes(bytes(data))
-                with self.assertRaises(subprocess.CalledProcessError):
-                    fleetctl.verify_backup(backup_path, key)
+                original = backup_path.read_bytes()
+                offset = len(fleetctl.BACKUP_MAGIC)
+                for i in (0, offset, offset+16, offset+64, -1):
+                    data = bytearray(original)
+                    data[i] ^= 0xff
+                    backup_path.write_bytes(data)
+                    with self.subTest(i=i), patch.object(fleetctl.subprocess, 'run') as decrypt:
+                        with self.assertRaises(ValueError):
+                            fleetctl.verify_backup(backup_path, key)
+                        decrypt.assert_not_called()
+                for data in (original[:-1], original+b'x', original[offset+48:]):
+                    backup_path.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        fleetctl.verify_backup(backup_path, key)
+
+    def test_tar_end_does_not_replace_gzip_verification(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+            tar.addfile(tarfile.TarInfo('remote/test'))
+        raw = buf.getvalue()
+        self.assertEqual(fleetctl._strict_archive(raw), {'remote/test':b''})
+        corrupt = raw[:-8]+bytes([raw[-8]^1])+raw[-7:]
+        # Reproduce the prior false success deterministically without relying on CBC padding.
+        with tarfile.open(fileobj=io.BytesIO(corrupt), mode='r:gz') as tar:
+            self.assertEqual(fleetctl._read_backup(tar), {'remote/test':b''})
+        for damaged in (corrupt, raw[:-1], raw+b'junk', raw+raw):
+            with self.assertRaises(ValueError):
+                fleetctl._strict_archive(damaged)
 
 
 if __name__ == '__main__':

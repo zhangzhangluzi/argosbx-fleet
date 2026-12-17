@@ -360,3 +360,7 @@ Clash 的 HTTP 国内域名 MRS 需要 8 MiB 的 Zstandard 窗口。仅检查下
 国内域名上限为 16 MiB。FlClash 三张 MRS 使用隐藏的「规则下载」组，先走日常线路，健康检查失败后尝试 DIRECT。半小时检查一次国内 IP 规则资源。首次下载在探测收敛前仍可能失败，备用直连要求客户端能访问该域名。已有缓存只能恢复同一个资源版本。Kuku 根域与子域直连。
 在美国发布机使用已核验的 Concord，在 Fleet 目录执行 `unshare -n python3 -B concord_profile.py < profile.yaml`。仅用于本项目可信的完整配置，需本地具备同版本三张 MRS。隔离网络禁用 TUN，回环替代目标站，验证自动切到 DIRECT、节点分组与规则计数、缓存一致性及离线重载。美国广告和地理规则变更在写入前调用此校验。未安装 Concord 的机器不会执行内核检查。
 用 `python3 -B concord_profile.py --effective effective.yaml < profile.yaml` 比较客户端最终配置和订阅 DNS，忽略由客户端管理的监听地址。未提供最终配置时无法判断用户本地覆写。
+
+### v1.2.92 备份兼容性
+新建备份采用 v3。请把本版本的恢复工具和密钥分别保存在可用的位置。旧版 Fleet 和直接调用 `openssl enc -d` 不能读取 v3。使用 `python3 fleetctl.py verify-backup --backup-file <备份> --passphrase-file <密钥文件>` 验证，待机恢复演练由 standby_bundle.py 使用同一个读取器。
+v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版本头、盐和完整 OpenSSL 密文计算 HMAC-SHA256，认证通过后再解密。内部文件清单按版本校验，剥离外层不能作为 v2 通过。新旧读取器路径都要求单个完整 gzip 流，拒绝截断、尾随数据和校验错误。v2 仅有内部清单认证，旧版无清单备份只能检查结构。无需改写已有备份。

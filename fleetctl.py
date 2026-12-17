@@ -7,6 +7,7 @@ import hmac
 import io
 import re
 import tarfile
+import zlib
 import json
 import os
 from pathlib import Path
@@ -193,11 +194,11 @@ def _read_backup(tar):
     return files
 
 
-def _backup_integrity(files, key, salt):
+def _backup_integrity(files, key, salt, schema=2):
     hashes = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
     raw = json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()
-    secret = hashlib.pbkdf2_hmac('sha256', key.read_bytes().splitlines()[0], b'fleet-v2:' + salt, 200000)
-    return {'schema': 2, 'salt': salt.hex(), 'sha256': hashes,
+    secret = hashlib.pbkdf2_hmac('sha256', key.read_bytes().splitlines()[0], f'fleet-v{schema}:'.encode() + salt, 200000)
+    return {'schema': schema, 'salt': salt.hex(), 'sha256': hashes,
             'hmac': hmac.digest(secret, raw, 'sha256').hex()}
 
 
@@ -282,43 +283,93 @@ def _backup_recovery(files, coverage):
             'rotation_eligible': not problems and status['original_snapshots_fresh'], **status}
 
 
+BACKUP_MAGIC = b'Fleet-v3\x00'
+MAX_ENCRYPTED = 192 * 1024 * 1024
+
+
+def _envelope_tag(key, salt, ciphertext):
+    secret = hashlib.pbkdf2_hmac('sha256', key.read_bytes().splitlines()[0],
+                                 b'fleet-envelope-v3:' + salt, 200000)
+    tag = hmac.new(secret, BACKUP_MAGIC + salt, 'sha256')
+    tag.update(ciphertext)
+    return tag.digest()
+
+
+def _seal_backup(ciphertext, key):
+    salt = os.urandom(16)
+    return BACKUP_MAGIC + salt + _envelope_tag(key, salt, ciphertext) + ciphertext
+
+
+def _strict_archive(data):
+    # tarfile stops at the end-of-archive marker before gzip necessarily checks CRC/ISIZE.
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        raw = decoder.decompress(data, 136 * 1024 * 1024 + 1)
+    except zlib.error:
+        raise ValueError('invalid gzip checksum or data') from None
+    if not decoder.eof or decoder.unused_data or len(raw) > 136 * 1024 * 1024:
+        raise ValueError('truncated, trailing or oversized gzip data')
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
+        return _read_backup(archive)
+
+
+def _open_backup(src, key):
+    if src.is_symlink() or not src.is_file() or not 0 < src.stat().st_size <= MAX_ENCRYPTED:
+        raise ValueError('invalid backup file')
+    encrypted = src.read_bytes()
+    digest = hashlib.sha256(encrypted).hexdigest()
+    schema = 2
+    if encrypted.startswith(BACKUP_MAGIC):
+        schema = 3
+        start = len(BACKUP_MAGIC)
+        salt = encrypted[start:start+16]
+        tag = encrypted[start+16:start+48]
+        encrypted = encrypted[start+48:]
+        if not encrypted or not hmac.compare_digest(tag, _envelope_tag(key, salt, encrypted)):
+            raise ValueError('backup ciphertext authentication failed')
+    if not encrypted.startswith(b'Salted__'):
+        raise ValueError('invalid backup header')
+    stream = subprocess.run(
+        ['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
+         '-pass', 'file:' + str(key)], input=encrypted, check=True,
+        capture_output=True, timeout=60).stdout
+    files = _strict_archive(stream)
+    if BACKUP_INTEGRITY not in files:
+        if schema == 3:
+            raise ValueError('备份缺少完整性清单')
+        return files, digest, None
+    try:
+        received = json.loads(files.pop(BACKUP_INTEGRITY))
+        salt = bytes.fromhex(received['salt'])
+        expected = _backup_integrity(files, key, salt, schema)
+        if (len(salt) != 16 or received['schema'] != schema or expected['sha256'] != received['sha256']
+                or not hmac.compare_digest(received['hmac'], expected['hmac'])):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ValueError('备份完整性或内容校验失败 (unauthenticated archive)') from None
+    return files, digest, schema
+
+
 def verify_backup(backup_file, passphrase_file):
-    import tempfile
     src = Path(backup_file).expanduser()
     key = resolve_passphrase_file({}, passphrase_file)
-    if not src.is_file() or src.is_symlink():
-        raise ValueError('备份文件不存在')
-    with tempfile.NamedTemporaryFile(mode='wb', delete=True) as plain:
-        subprocess.run(
-            ['openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
-             '-in', str(src), '-out', plain.name, '-pass', 'file:' + str(key)],
-            check=True, capture_output=True,
-        )
-        with tarfile.open(plain.name, mode='r:gz') as tar:
-            files = _read_backup(tar)
+    files, digest, schema = _open_backup(src, key)
     required = ('local/servers.json', 'remote/var/lib/sub-store/sub-store.json', 'remote/etc/caddy-sub/Caddyfile')
     if not all(name in files for name in required):
         raise ValueError('备份缺少关键文件')
-    report = {'file': str(src), 'sha256': hashlib.sha256(src.read_bytes()).hexdigest(), 'members': len(files)}
-    integrity = files.pop(BACKUP_INTEGRITY, None)
-    if integrity is None:
+    report = {'file': str(src), 'sha256': digest, 'members': len(files) + int(schema is not None)}
+    if schema is None:
         if json.loads(files.get('remote/manifest.json', b'{}')).get('schema') == 2:
             raise ValueError('备份缺少完整性清单')
         return {**report, 'verified': False, 'format': 'legacy', 'integrity_verified': False,
                 'status': 'required_paths_only', 'archive_complete': False, 'rotation_eligible': False,
                 'takeover_ready': False, 'live_authorization_verified': False}
     try:
-        received = json.loads(integrity)
-        salt = bytes.fromhex(received['salt'])
-        expected = _backup_integrity(files, key, salt)
-        if (len(salt) != 16 or received['schema'] != 2 or expected['sha256'] != received['sha256']
-                or not hmac.compare_digest(received['hmac'], expected['hmac'])):
-            raise ValueError
         coverage = _backup_coverage(files)
         recovery = _backup_recovery(files, coverage)
     except Exception:
         raise ValueError('备份完整性或内容校验失败') from None
-    return {**report, 'verified': True, 'format': 'v2', 'integrity_verified': True,
+    return {**report, 'verified': True, 'format': f'v{schema}', 'integrity_verified': True,
             'coverage': coverage, **recovery}
 
 
@@ -453,7 +504,7 @@ def create_backup(config, config_path, backup_file=None, passphrase_file=None, k
                 if not all(k.startswith('remote/') for k in files):
                     raise ValueError('备份来源目录异常')
                 files['local/servers.json'] = inv_path.read_bytes()
-                files[BACKUP_INTEGRITY] = json.dumps(_backup_integrity(files, key, os.urandom(16))).encode()
+                files[BACKUP_INTEGRITY] = json.dumps(_backup_integrity(files, key, os.urandom(16), schema=3)).encode()
                 for name, body in sorted(files.items()):
                     info = tarfile.TarInfo(name)
                     info.mode, info.size = 0o600, len(body)
@@ -463,6 +514,7 @@ def create_backup(config, config_path, backup_file=None, passphrase_file=None, k
                  '-in', plain.name, '-out', str(tmp_path), '-pass', 'file:' + str(key)],
                 check=True, capture_output=True,
             )
+            tmp_path.write_bytes(_seal_backup(tmp_path.read_bytes(), key))
             verified = verify_backup(tmp_path, key)
             if not verified['integrity_verified']:
                 raise ValueError('新备份缺少完整性证明')

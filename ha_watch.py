@@ -32,18 +32,31 @@ def _ledger(path, tokens):
     return 'revoked' if set(tokens.values()) & data['denied'].keys() else 'ready'
 
 
-def _ready(settings):
+def _ready(settings, diagnostics=None):
+    info = diagnostics if diagnostics is not None else {}
+    stage = 'manifest'
     try:
         folder, meta = delivery._snapshot(settings['root'])
+        info['remaining_seconds'] = {name:int(end-time.time()) for name,end in meta['expires'].items()}
         if min(meta['expires'].values()) - time.time() < MIN_LIFE:
             return 'expiring', None
-        for name in meta['files']:
-            delivery._checked(folder, meta, name)
+        stage = 'file_digest'
+        files = {name:delivery._checked(folder,meta,name) for name in meta['files']}
+        stage = 'formats_and_rules'
+        paths, requests = delivery.payload._dependencies(files, settings)
+        if paths != meta['paths']:
+            raise ValueError('asset route mismatch')
+        delivery.payload._check_extras(files, meta, requests)
+        info['verified_files'] = len(files)
+        stage = 'ledger'
         status = _ledger(settings['ledger'], meta['tokens'])
         if status != 'ready':
             return status, None
         return status, (folder, meta)
-    except Exception:
+    except Exception as error:
+        if stage == 'manifest' and str(error) == 'expired or invalid snapshot':
+            stage = 'expiry_or_clock'
+        info.update(stage=stage, error_type=type(error).__name__)
         return 'unavailable', None
 
 
@@ -162,7 +175,8 @@ def run(settings, *, enabled=False):
         key, = [key for key, rec in dns['records'].items()
                 if rec['name'] == origin.hostname and rec['proxied'] is (kind == 'public')]
         mapping[kind] = key
-    readiness, ready = _ready(settings)
+    diagnostics = {}
+    readiness, ready = _ready(settings, diagnostics)
     with ThreadPoolExecutor(max_workers=4) as pool:
         tasks = {(kind, side): pool.submit(_pair, settings, origin, uri, side, ready)
                  for kind, (origin, uri) in endpoints.items() for side in ('us', 'jp')}
@@ -175,7 +189,7 @@ def run(settings, *, enabled=False):
         observations[record] = {'us': True if us == 'ok' else False if us in FAILURES else None,
                                 'jp': readiness == 'ready' and jp == 'ok'}
     result = ha_dns.run(dns, observations, enabled=enabled)
-    return {**result, 'probes': probes, 'readiness': readiness}
+    return {**result, 'probes': probes, 'readiness': readiness, 'diagnostics': diagnostics}
 
 
 def main():

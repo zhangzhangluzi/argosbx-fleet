@@ -205,7 +205,7 @@ def _build(settings):
     _check_extras(files, meta, requests)
     if (initial != unified_lkg._generation(root) or folder != seven_lkg._generation(slot)
             or raw != recovery._read(db, seven_fallback.MAX_DATABASE)):
-        raise ValueError('source changed during capture')
+        raise CaptureChanged('source changed during capture')
     meta['files'] = _hashes(files)
     _check_time(meta)
     return _pack(meta, files)
@@ -304,9 +304,17 @@ def _commit(root, meta, files):
         shutil.rmtree(path, ignore_errors=True)
 
 
+class CaptureChanged(ValueError):
+    pass
+
+
 def build(settings: dict) -> bytes:
     try:
-        return _build(settings)
+        try:
+            return _build(settings)
+        except CaptureChanged:
+            # Discard the entire mixed generation. Read authorization again.
+            return _build(settings)
     except Exception as error:
         raise ValueError('HA capture rejected (' + type(error).__name__ + ')') from None
 

@@ -482,7 +482,7 @@ def _retain_backup(tmp_path, out_dir, requested, eligible, keep):
     return target
 
 
-def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5):
+def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5, *, extra_files=None):
     import tempfile
     key = resolve_passphrase_file(config, passphrase_file)
     coord = config['coordinator']
@@ -503,6 +503,10 @@ def create_backup(config, config_path, backup_file=None, passphrase_file=None, k
                 files = _read_backup(src_tar)
                 if not all(k.startswith('remote/') for k in files):
                     raise ValueError('备份来源目录异常')
+                for name, body in (extra_files or {}).items():
+                    if not name.startswith('remote/nodes/') or '..' in Path(name).parts or name in files:
+                        raise ValueError('unsafe recovery path')
+                    files[name] = body
                 files['local/servers.json'] = inv_path.read_bytes()
                 files[BACKUP_INTEGRITY] = json.dumps(_backup_integrity(files, key, os.urandom(16), schema=3)).encode()
                 for name, body in sorted(files.items()):

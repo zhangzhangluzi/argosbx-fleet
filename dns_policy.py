@@ -333,21 +333,28 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, chin
         result = result[:start] + '\n' + ''.join(s + '\n' for s in lines) + host_section[len('[Host]\n'):] + result[end:]
     return kuku_shadowrocket(update_shadowrocket_policy(result))
 
+STAR_HOST = '+.starvpn.cn'
+STAR_RULE = 'DOMAIN-SUFFIX,starvpn.cn,DIRECT'
+# DNS snapshot for clients dialing the relay by IP. Never include cloud ranges.
+STAR_RELAYS = ('106.54.199.236', '111.229.141.225', '124.222.30.215', '124.223.11.209', '124.223.84.97')
+STAR_IP_RULES = tuple(f'IP-CIDR,{ip}/32,DIRECT,no-resolve' for ip in STAR_RELAYS)
 KUKU_RULE = 'DOMAIN-SUFFIX,kukuvm.com,DIRECT'
 DOWNLOAD = '规则下载'
 DOWNLOAD_JS = """config['proxy-groups'].push({name:'规则下载',type:'fallback',hidden:true,proxies:['日常线路','DIRECT'],url:config['rule-providers']['国内IP'].url,interval:1800,lazy:false,timeout:5000});"""
 
 
 def kuku_routes(rules):
-    rules = [r for r in rules if not r.startswith('DOMAIN-SUFFIX,kukuvm.com,')]
+    rules = [r for r in rules if r not in STAR_IP_RULES and not r.startswith((
+        'DOMAIN-SUFFIX,kukuvm.com,', 'DOMAIN-SUFFIX,starvpn.cn,'))]
     pos = next((i for i,r in enumerate(rules) if r.startswith(('RULE-SET,广告域名,','DOMAIN-SET,','FINAL,','MATCH,'))),len(rules))
-    return rules[:pos]+[KUKU_RULE]+rules[pos:]
+    return rules[:pos]+[KUKU_RULE, STAR_RULE, *STAR_IP_RULES]+rules[pos:]
 
 
 def apply_download_policy(config, client):
     config['rules'] = kuku_routes(config['rules'])
     config['dns']['nameserver-policy']['+.kukuvm.com'] = [
         url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
+    config['dns']['nameserver-policy'][STAR_HOST] = list(config['dns']['nameserver-policy']['+.kukuvm.com'])
     if client == 'clash':
         from concord_check import LIMIT
         providers = config.get('rule-providers', {})

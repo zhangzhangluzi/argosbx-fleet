@@ -68,7 +68,7 @@ python3 servers.py publish
 
 已有独立维护的真实来源可在 0600 清单的 `subscription.protected_sources` 中登记为 `{源名称: 对象 SHA-256}`。摘要由新版发布器的 `servers.digest()` 对同一后端 `get(config, 'sub', name)` 的原生 API 对象计算，清单只保存引用。接管时保留现有来源顺序和处理器。先验证临时对象的三个客户端导出、国家入口和全部受保护节点，再核对原集合和摘要。线上来源缺失、存在未登记成员或对象漂移时停止。改变成员或策略需先核对线上差异并作为单独的发布迁移处理。
 
-受保护来源可在私有清单的 `subscription.protected_countries` 登记国家订阅。以台湾为例，`{"TW":{"label":"台湾","sources":["example-tw"],"node_prefixes":["TW"]}}` 使用已经登记在 `protected_sources` 的来源，并引用现有节点的命名首段。发布先验证同一来源的候选配置，再补齐 `shadowrocket-tw`，沿用原统一地址的 `format=shadowrocket-tw`。已有同成员的正式集合会继续使用现行处理器，成员发生意外变化时发布停止。初始化新机时 cloudflared 固定使用 2026.12.0 的校验资产。
+受保护来源可在私有清单的 `subscription.protected_countries` 登记国家订阅。以台湾为例，`{"TW":{"label":"台湾","sources":["example-tw"],"node_prefixes":["TW"]}}` 使用已经登记在 `protected_sources` 的来源，并引用现有节点的命名首段。发布先验证同一来源的候选配置，再补齐 `shadowrocket-tw`，沿用原统一地址的 `format=shadowrocket-tw`。已有同成员的正式集合会继续使用现行处理器，成员发生意外变化时发布停止。初始化新机时 cloudflared 固定使用 2026.12.1 的校验资产。
 
 Sub-Store 的 `/download/collection/all` 和单服务器导出按客户端返回完整配置。FlClash 使用 Clash 模板，Stash 使用包含分组、分流、DNS 和去广告的 Stash 模板。可用 `target=Stash` 指定格式，URL 路径中的目标优先于查询参数和 User-Agent。原统一订阅 `all` 的通用下载和 `/api/file/stash` 对所有 Stash 版本交付同一份完整配置，包含 XHTTP 和 VLESS Encryption。Stash 3.4/3.5 无法使用 XHTTP。单机和独立七地区订阅继续按版本使用兼容集合，分组随实际节点重建。Stash 文件响应保留 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`。[Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)
 
@@ -347,7 +347,7 @@ v1.2.23 的验证矩阵包含 Node.js 24.22.2 LTS 与 Sub-Store 2.44.2。现有�
 ### 可选的订阅自动接管
 维护包只提供组件。启用前要分别准备主机与备用机的私有配置、单域 DNS 权限和两份单域证书，原有代理服务无需停机。
 1. 备用机使用 `ha_routes.render` 增加限定来源的同步路由和两个只读下载站点。先校验 Caddy 配置，再热加载。接收进程 `fleet-ha-receive.service` 仅监听 Unix 套接字。初始授权账本必须绑定三个独立的分享摘要并保持未启用。
-2. 主机使用不同的密钥签名发布请求与撤销请求。在临时库执行合成撤销并确认回执。仅在核对 Sub-Store 2.44.39 单写进程与同步写库行为后，保留原 NODE_OPTIONS 并预加载 `ha_guard.cjs`，单独重启 Sub-Store。撤销未获确认会阻止写入并退出，由原服务重启。更换版本、外部写库、离线恢复前须停用接管并重新核对授权。不得回滚撤销账本。新分享需重新核准。
+2. 主机使用不同的密钥签名发布请求与撤销请求。在临时库执行合成撤销并确认回执。仅在核对 Sub-Store 2.44.52 单写进程与同步写库行为后，保留原 NODE_OPTIONS 并预加载 `ha_guard.cjs`，单独重启 Sub-Store。撤销未获确认会阻止写入并退出，由原服务重启。更换版本、外部写库、离线恢复前须停用接管并重新核对授权。不得回滚撤销账本。新分享需重新核准。
 3. 主机 `fleet-ha-publish.timer` 每三分钟发送已校验快照，保留原生成时间，最多两小时。证书变更时同步，备用机 `fleet-ha-certs.timer` 验证证书链、私钥、有效期与回环 TLS。确认快照与当前授权一致才启用账本。
 4. 在备用机运行 `python3 -B ha_watch.py /etc/argosbx-ha/watch.json` 只读核对实际入口。两个域名、授权、证书和全部下载验收通过后再启用 `fleet-ha-watch.timer`。每分钟核对固定源站，网络错误与 5xx 需复验。连续三轮失败、备用快照剩余至少十五分钟且已就绪才切换该 A 记录。连续五轮恢复才回切。DNS 缓存会影响客户端实际切换时间。
 5. 停用时先停止巡检计时器并等在途任务结束，核对 DNS 实际值与状态文件。主机恢复后分别恢复受管记录，保留备用下载直到缓存过期。确认备用机不再交付任何分享后才能撤下写保护，随后方可退回不含这些组件的维护包。冲突或不确定写入需人工核实，不能直接删除状态重试。
@@ -364,3 +364,9 @@ Clash 的 HTTP 国内域名 MRS 需要 8 MiB 的 Zstandard 窗口。仅检查下
 ### v1.2.92 备份兼容性
 新建备份采用 v3。请把本版本的恢复工具和密钥分别保存在可用的位置。旧版 Fleet 和直接调用 `openssl enc -d` 不能读取 v3。使用 `python3 fleetctl.py verify-backup --backup-file <备份> --passphrase-file <密钥文件>` 验证，待机恢复演练由 standby_bundle.py 使用同一个读取器。
 v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版本头、盐和完整 OpenSSL 密文计算 HMAC-SHA256，认证通过后再解密。内部文件清单按版本校验，剥离外层不能作为 v2 通过。新旧读取器路径都要求单个完整 gzip 流，拒绝截断、尾随数据和校验错误。v2 仅有内部清单认证，旧版无清单备份只能检查结构。无需改写已有备份。
+
+### v1.2.94 双机恢复和订阅检查
+在配置 US 协调机与 JP 接管机的管理端设置 ARGOSBX_SERVERS_FILE，使用同目录的私有 backup-passphrase。运行 `python managed_backup.py --force` 立即创建并演练，定时任务每小时执行不带参数的命令，每天成功一次便跳过，每周首次执行隔离恢复。管理端须开机且可以 SSH 到两机。只轮换 managed 命名的密文，保留最近 7 个成功日期及 4 个有备份的自然周。两机 /var/backups/fleet-managed 接收密文，管理端 backups/managed.json 记录结果。创建同目录 managed-backup.enabled 后，servers.py publish 在写入前强制备份，出错停止。请另行离线保管解密口令和管理私钥。
+恢复先用 fleetctl 验证 v3 完整性，在隔离目录读取 remote/nodes/{us,jp}。按原权限恢复 SSH 公钥和配置、证书与协议文件、隧道凭据及 systemd 配置，再核对原版程序和监听，恢复订阅和快照。不要覆盖较新的撤销账本或直接启用旧授权。恢复演练覆盖订阅与 TLS，节点材料检查文件和 JSON，不能替代空机启动实测。
+日本运行 delivery_drill.py，从标准输入读含 collection、policy、ads 的私有 JSON，按实时账本验证 7 个统一和国家入口、6 个七地区入口及 6 个规则资源，再模拟拒绝。无 DNS 写入。Stash 和 Shadowrocket 保持原地址，通过接管快照提供规则，仍受快照时限和授权约束。
+星空组网使用 starvpn.cn 后缀、国内解析及 5 条已解析中转 IPv4 单地址规则。发布时复核 free.sh.starvpn.cn 的 A 记录，移除已失效的单地址。192.168.188.0/24 由 LAN /16 直连覆盖，Clash 额外排除 TUN 路由。

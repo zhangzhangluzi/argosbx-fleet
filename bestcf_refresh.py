@@ -99,7 +99,7 @@ def regions_of(nodes, groups, variant):
     return members
 
 
-def check_japan(nodes, groups):
+def check_japan(nodes, groups, *, stash=False):
     entries = {name for name in nodes if name.startswith('CF入口-')}
     exits = [nodes[name] for name in members_of(JAPAN, groups, nodes)]
     if groups[JAPAN].get('interval') != 1800:
@@ -110,8 +110,12 @@ def check_japan(nodes, groups):
         return len(entries), len(exits)
     for node in exits:
         ws = node.get('ws-opts') or {}
+        # Sub-Store 2.44.52 renders VLESS TLS names as sni for Stash.
+        # A second field must agree. Clash still needs servername.
+        expected = node.get('servername', node.get('sni') if stash else None)
         if (node.get('type') != 'vless' or node.get('network') != 'ws' or node.get('tls') is not True or
-                node.get('servername') != JAPAN_HOST or node.get('skip-cert-verify') is True or
+                expected != JAPAN_HOST or node.get('sni', JAPAN_HOST) != JAPAN_HOST or
+                node.get('skip-cert-verify') is True or
                 ws.get('path') != '/' or ws.get('headers', {}).get('Host') != JAPAN_HOST or
                 {'reality-opts', 'dialer-proxy', 'underlying-proxy', 'flow'} & node.keys()):
             raise RefreshError('invalid-japan-transport', region=JAPAN)
@@ -295,7 +299,7 @@ def variant_counts(body, variant, *, strict=True):
     if variant.startswith('stash-'):
         checked_variant(body, variant, {})
         doc, nodes, groups = profile(body)
-        check_japan(nodes, groups)
+        check_japan(nodes, groups, stash=True)
         dns = doc['dns']['nameserver-policy']
         required = 'geosite:cn' if variant == 'stash-legacy' else 'rule-set:国内域名'
         if required not in dns:

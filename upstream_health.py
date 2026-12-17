@@ -36,7 +36,7 @@ KINDS = ('remote', 'local-export', 'snapshot')
 TIME_BASES = ('generated', 'object_updated', 'http_modified')
 NUMERIC_FIELDS = ('last_attempt', 'last_success', 'last_fresh_success', 'snapshot_at',
                   'content_seen_since', 'last_change_observed',
-                  'consecutive_failures', 'http_status', 'nodes', 'elapsed_ms')
+                  'consecutive_failures', 'http_status', 'nodes', 'elapsed_ms', 'attempts', 'headers_ms', 'body_ms', 'first_ms')
 ERRORS = ('ValueError', 'HTTPError', 'URLError', 'TimeoutError', 'ConnectionError',
           'OSError', 'ParserError', 'ScannerError', 'UnicodeDecodeError')
 
@@ -151,7 +151,7 @@ def check_body(body):
     return len(nodes)
 
 
-def check_source(source, opener=None):
+def _attempt(source, opener=None, timeout=TIMEOUT):
     """Fetch directly, verify TLS and never follow a redirect carrying a private URL."""
     started = time.monotonic()
     result = {'name': source['name'], 'passed': False}
@@ -175,7 +175,9 @@ def check_source(source, opener=None):
         request = urllib.request.Request(url, headers={'User-Agent': source['ua'], 'Accept-Encoding': 'identity',
                                                        'Cache-Control': 'no-cache'})
         opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=TIMEOUT) as response:
+        with opener.open(request, timeout=timeout) as response:
+            opened = time.monotonic()
+            result['headers_ms'] = round(1000*(opened-started))
             result['http_status'] = response.status
             if response.status != 200:
                 raise ValueError('unexpected source status')
@@ -187,6 +189,7 @@ def check_source(source, opener=None):
                     result['snapshot_time_basis'] = 'http_modified'
                 except (ValueError, OverflowError, TypeError, OSError):
                     pass
+        result['body_ms'] = round(1000*(time.monotonic()-opened))
         result['content_sha256'] = hashlib.sha256(body).hexdigest()
         result['passed'] = True
     except urllib.error.HTTPError as error:
@@ -200,6 +203,20 @@ def check_source(source, opener=None):
     finally:
         result['elapsed_ms'] = round((time.monotonic() - started) * 1000)
     return result
+
+
+def check_source(source, opener=None):
+    previous = source.get('_budget', TIMEOUT)
+    first = _attempt(source, opener, previous)
+    first['attempts'] = 1
+    if (first['passed'] or source.get('kind','remote') != 'remote' or
+            first.get('error_type') not in ('TimeoutError','ConnectionError','URLError')
+            and first.get('http_status') not in (502,503,504)):
+        return first
+    time.sleep(.5)
+    retry = _attempt(source, opener, min(15,previous+3))
+    retry.update(attempts=2, first_ms=first['elapsed_ms'])
+    return retry
 
 
 def read_state(path):
@@ -355,6 +372,9 @@ def run(instance, database=DATABASE, state_dir=STATE_DIR, now=None, checker=chec
                     and type(last) in (int, float) and 0 <= now - last < INTERVAL):
                 return {'skipped': True, 'status': previous['status']}
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                if checker is check_source:
+                    pending = [dict(row, _budget=min(12,max(TIMEOUT,2+int(
+                        old.get(row['name'],{}).get('elapsed_ms',0)/1000*1.5)))) for row in pending]
                 results = list(pool.map(checker, pending))
             if [r.get('name') for r in results] != [s['name'] for s in pending]:
                 raise ValueError('source result mismatch')

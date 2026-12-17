@@ -54,6 +54,18 @@ class WatchTests(unittest.TestCase):
         self.clock.return_value += 60
         return w.run(self.settings, enabled=True)
 
+    def test_full_delivery_matrix(self):
+        import delivery_drill
+        from unittest.mock import patch
+        with patch.object(delivery_drill, 'audit') as audit:
+            result = delivery_drill.drill(self.settings, dict(collection='c'*32, policy='p'*32, ads='x'*32))
+            self.assertEqual(result, dict(downloads=19, denied=7))
+            self.assertEqual(audit.call_count,19)
+        diagnostics = {}
+        (self.root/'active/seven/stash-modern.yaml').write_bytes(b'bad')
+        self.assertEqual(w._ready(self.settings,diagnostics)[0],'unavailable')
+        self.assertEqual(diagnostics['stage'],'file_digest')
+
     def test_dry_run_and_explicit_fixed_targets(self):
         data = w.run(self.settings)
         self.assertFalse(data['enabled'])

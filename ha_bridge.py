@@ -223,7 +223,12 @@ def _send_bundle(cfg, packet, source):
 def publish(cfg):
     import ha_payload,ha_certs
     source=protected()
-    packet=ha_payload.build(cfg)
+    try:
+        packet=ha_payload.build(cfg)
+    except ValueError as error:
+        cause = error.__context__
+        print('HA capture failed:',type(cause).__name__,file=sys.stderr)
+        raise
     expect(protected()==source)
     answer=_send_bundle(cfg,packet,source)
     hosts=[urlsplit(cfg[k]).hostname for k in ('public_url','backend_url')]

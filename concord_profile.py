@@ -15,7 +15,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 import yaml
 from concord_check import LIMIT, BINARY
-from dns_policy import DOWNLOAD, KUKU_RULE, DOMESTIC_RESOLVERS
+from dns_policy import DOWNLOAD, KUKU_RULE, STAR_RULE, STAR_HOST, DOMESTIC_RESOLVERS
 
 MIN = {'国内域名': 10000, '国内IP': 1000, '广告域名': 100}
 
@@ -26,8 +26,9 @@ def check_dns(profile, effective=None):
     policy = dns['nameserver-policy']
     if (dns.get('enable') is not True or dns.get('enhanced-mode') != 'fake-ip'
             or dns.get('append-system') or dns.get('direct-nameserver') != local
-            or any(policy.get(key) != local for key in ('+.kukuvm.com', 'rule-set:国内域名'))
+            or any(policy.get(key) != local for key in ('+.kukuvm.com', STAR_HOST, 'rule-set:国内域名'))
             or not dns.get('nameserver') or not all(s.endswith('#日常线路') for s in dns['nameserver'])
+            or STAR_RULE not in profile["rules"][:profile["rules"].index("RULE-SET,广告域名,去广告")]
             or KUKU_RULE not in profile["rules"][:profile["rules"].index("RULE-SET,广告域名,去广告")]):
         raise ValueError('DNS or Kuku policy mismatch')
     if effective is not None:

@@ -17,7 +17,7 @@ import urllib.error
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.dont_write_bytecode = True
-from fleet import WORKSPACE, STATE, read, active_config
+from fleet import WORKSPACE, STATE, read, active_config, DEFAULT
 
 WORK = Path(__file__).resolve().parent
 PLAN = STATE/'server-plan.json'
@@ -733,7 +733,12 @@ def main():
             if args.command=='check':result={'校验通过':True,'服务器':[s['id'] for s in config['servers']]}
             elif args.command=='generate':result={'生成成功':True,'文件':str(STATE/'substore-payload.json'),'订阅源数量':len(generate(config)['subscriptions'])}
             elif args.command=='plan':result=summarize(prepare(config))
-            elif args.command=='publish':result=publish(config)
+            elif args.command=='publish':
+                inventory = Path(os.environ.get('ARGOSBX_SERVERS_FILE', DEFAULT)).expanduser().resolve()
+                if inventory.with_name('managed-backup.enabled').is_file():
+                    import managed_backup
+                    managed_backup.run(config, inventory, force=True)
+                result=publish(config)
             else:result=[publication.recover(p,config,get,request,digest) for p in [JOURNAL,STAGING]]
         if args.command=='publish':
             result['独立规则同步']=sync_standard_rules(config)

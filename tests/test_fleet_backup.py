@@ -86,7 +86,7 @@ class BackupTests(unittest.TestCase):
                     + name.encode() + b'}}\n')
             policy = b'[General]\n[Proxy Group]\n[Rule]\nDOMAIN-SET,x,REJECT\nGEOIP,CN,DIRECT\nFINAL,DIRECT'
             countries = {'shadowrocket-' + cc + '.txt': b'vless://x@example.org:443#' + cc.upper().encode() + b'-one'
-                         for cc in ('jp', 'us', 'tw')}
+                         for cc in ('jp', 'us')}
             profiles = {'clash.yaml': yaml, 'stash-modern.yaml': yaml, 'stash-legacy.yaml': yaml,
                         'shadowrocket.txt': b'\n'.join(countries.values()), 'shadowrocket-config.conf': policy}
             unified = root / 'srv/argosbx/sub-lkg'
@@ -106,7 +106,7 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(json.loads(files['remote/manifest.json'])['seven_created_at'], now)
             files['local/servers.json'] = b'{"coordinator":"us"}'
             self.assertEqual(fleetctl._backup_coverage(files), {
-                'rules': 1, 'seven': 6, 'unified': 8, 'preferred': True, 'dropins': 1, 'unified_manifest': True})
+                'rules': 1, 'seven': 6, 'unified': 7, 'preferred': True, 'dropins': 1, 'unified_manifest': True})
             changed = {**files, fleetctl.UNIFIED_PREFIX + 'clash.yaml': yaml + b'\n'}
             with self.assertRaises(ValueError):
                 fleetctl._backup_coverage(changed)

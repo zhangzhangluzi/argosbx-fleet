@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.91
+
+FlClash 国内域名上限调整为 16 MiB。规则下载支持备用直连，增加 DNS 覆写检查、Concord 冷启动和缓存重载验收。Kuku 域名直连。统一订阅和恢复检查按日本、美国两地维护，七地区独立来源保留。
+
 # ArgoSBX Fleet v1.2.89
 
 统一和七地区的 Clash 完整配置为星空组网排除 `192.168.188.0/24`，并直连进程名为 `stars` 或 `stars.exe` 的流量。保留已有 TUN 排除、明文 DNS 防护和远控程序规则。Stash 和 Shadowrocket 沿用各自的私网处理。

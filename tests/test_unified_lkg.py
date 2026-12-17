@@ -144,7 +144,7 @@ class Generations(unittest.TestCase):
             self.assertTrue(u._caddy_verified(slot, data))
             self.assertEqual(run.call_args.kwargs['user'], 'caddy-sub')
             self.assertEqual(run.call_args.kwargs['group'], 'caddy-sub')
-            self.assertEqual(len(run.call_args.kwargs['input'].splitlines()), 8)
+            self.assertEqual(len(run.call_args.kwargs['input'].splitlines()), 7)
             self.assertIn(str(slot / 'clash.yaml').encode(), run.call_args.kwargs['input'])
             run.return_value.returncode = 1
             self.assertFalse(u._caddy_verified(slot, data))
@@ -174,7 +174,7 @@ class Generations(unittest.TestCase):
             u.stage(self.src, data, 'c'*32, self.now)
             self.assertTrue(u.sync(self.src, self.dst)['published'])
             self.assertTrue(u.published(self.work, 'c'*32))
-            self.assertEqual(json.loads((self.work/u.RECEIPT).read_text())['files'], 8)
+            self.assertEqual(json.loads((self.work/u.RECEIPT).read_text())['files'], 7)
             os.environ['INVOCATION_ID'] = 'another'
             self.assertEqual(u.sync(self.src, self.dst)['synced'], 0)
             self.assertFalse(u.published(self.work, 'c'*32))

@@ -50,7 +50,7 @@ class RecoveryTests(unittest.TestCase):
 
         profile = test_subscription_health.VariantAndLkgTests()
         profile.setUp()
-        for name, body in profile._matrix().items():
+        for name, body in profile._matrix(retired=True).items():
             (self.unified / name).write_bytes(body_with_rules(name, body))
         for variant, data in test_bestcf_refresh.matrix(3).items():
             name = r.seven_lkg.VARIANTS[variant][1]
@@ -70,7 +70,7 @@ class RecoveryTests(unittest.TestCase):
             status = r.drill(self.base)
         self.assertTrue(status['passed'])
         self.assertEqual(status['public_assets_verified'], 4)
-        self.assertEqual(status['unified_formats'], 8)
+        self.assertEqual(status['unified_formats'], 7)
         self.assertEqual(status['seven_formats'], 6)
         self.assertEqual(status['seven_nodes'], 9)
         self.assertFalse(status['original_snapshots_fresh'])
@@ -197,7 +197,7 @@ class RecoveryTests(unittest.TestCase):
         refused()
 
     def test_incomplete_and_corrupt_inputs_fail_with_sanitized_stage(self):
-        for stage, path in (('unified', self.unified / 'shadowrocket-tw.txt'),
+        for stage, path in (('unified', self.unified / 'shadowrocket-jp.txt'),
                             ('seven', self.seven / 'raw.txt'),
                             ('seven', self.seven / 'response-headers.json'),
                             ('rules', next((self.base / 'ad-rules').glob('*.mrs'))),

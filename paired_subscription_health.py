@@ -21,7 +21,7 @@ from subscription_health import measure, measure_variant, variant_spec, variant_
 PATHS = ('public', 'caddy-origin', 'sub-store')
 
 FORMATS = ('clash', 'stash-modern', 'stash-legacy', 'shadowrocket', 'shadowrocket-config',
-           'shadowrocket-jp', 'shadowrocket-us', 'shadowrocket-tw',
+           'shadowrocket-jp', 'shadowrocket-us',
            'original-stash-modern', 'original-stash-legacy')
 RETRIABLE = {'tls','dns','dns_or_connect','connect','first_byte','body_transfer','probe_deadline'}
 REMOTE = """

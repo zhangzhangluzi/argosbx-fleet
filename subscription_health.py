@@ -375,7 +375,7 @@ def checked_variant(body, variant, minimum_by_prefix, *, country_prefixes=None, 
             # Older standalone probes do not have the inventory. Tokyo is the
             # independent Japanese source in the original unified subscription.
             if country_prefixes is None:
-                allowed = ('JP-', 'tokyo-') if code == 'jp' else (code.upper() + '-',)
+                allowed = ('JP-', 'tokyo-') if code == 'jp' and 'tokyo-' in minimum_by_prefix else (code.upper() + '-',)
             else:
                 allowed = tuple(country_prefixes.get(code, ()))
             if not all(name.startswith(allowed) for name in names):

@@ -9,6 +9,7 @@ import sys
 from urllib.parse import urlsplit
 
 import ad_rules
+import concord_check
 from storage import atomic, lock, save
 
 
@@ -158,6 +159,8 @@ def use_providers(profile, config, snapshot):
     for kind, (_, _, key) in PROVIDERS.items():
         if key in providers:
             name = asset_name(kind, snapshot[kind])
+            if kind == 'cn-domain' and providers[key].get('type') == 'http' and providers[key].get('format') == 'mrs':
+                providers[key]['size-limit'] = concord_check.LIMIT
             providers[key]['url'] = asset_url(config, kind, snapshot)
             providers[key]['path'] = './rules/' + name
     return profile
@@ -209,6 +212,9 @@ def refresh_if_configured(settings, verify_only=False):
         return {'configured': True, 'verified': True, 'changed': False,
                 'counts': {k: v['count'] for k, v in previous.items()}}
     snapshot, blobs = fetch()
+    if concord_check.BINARY.is_file():
+        provider = {'type': 'http', 'behavior': 'domain', 'format': 'mrs', 'size-limit': concord_check.LIMIT}
+        concord_check.validate(concord_check.BINARY, provider, blobs['cn-domain'])
     if snapshot == previous:
         check_assets(asset_cfg, snapshot)
         return {'configured': True, 'verified': True, 'changed': False,
@@ -224,6 +230,15 @@ def refresh_if_configured(settings, verify_only=False):
             country_routes.geo_finish(restore=True)
             raise
         check_assets(asset_cfg, snapshot)
+        if concord_check.BINARY.is_file():
+            import concord_profile, yaml
+            for scope in ad_delivery.aggregates(settings):
+                body = ad_delivery.request(api, '/api/file/' + scope['prefix'] + 'clash',
+                                           raw=True, user_agent='FlClash/0.9.6')
+                profile = use_providers(yaml.safe_load(body), asset_cfg, snapshot)
+                profile_group = next(g for g in profile['proxy-groups'] if g['name'] == '规则下载')
+                profile_group['url'] = profile['rule-providers']['国内IP']['url']
+                concord_profile.preflight(profile)
         items = []
         for scope in ad_delivery.aggregates(settings):
             prefix = scope['prefix']

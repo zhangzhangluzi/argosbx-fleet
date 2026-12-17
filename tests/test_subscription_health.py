@@ -201,7 +201,7 @@ class VariantAndLkgTests(unittest.TestCase):
         self.assertEqual(subscription_health.checked_variant(self.sr_config, 'shadowrocket-config', self.cfg['minimum_by_prefix'])[1], 8)
         self.assertEqual(subscription_health.checked_variant(b'trojan://pw@d.example:443#TW-1\n', 'shadowrocket-tw', {})[1], 1)
 
-    def _matrix(self):
+    def _matrix(self, retired=False):
         self.cfg['country_prefixes'] = {'jp': ['JP-', 'tokyo-'], 'us': ['US-'], 'tw': ['TW-']}
         self.cfg['minimum_by_prefix'].update({'TW-': 1, 'tokyo-': 1})
         self.cfg['original_stash_url'] = 'https://raw.example.com:8443/' + 's' * 24 + '/download/collection/all?target=Stash'
@@ -216,11 +216,17 @@ class VariantAndLkgTests(unittest.TestCase):
             else:
                 node['password'] = 'pw'
         members = {'地区-日本': ['JP-1', 'JP-2', 'tokyo-1'], '地区-美国': ['US-1'], '地区-台湾': ['TW-1']}
+        if retired:
+            profile['proxies'] = profile['proxies'][:3]
+            members.pop('地区-台湾')
+            members['地区-日本'].remove('tokyo-1')
         profile['proxy-groups'].extend({'name': k, 'proxies': v, 'type': 'url-test'} for k,v in members.items())
         groups = '\n'.join(k + ' = url-test, ' + ', '.join(v) + ', url=https://test.invalid/x, interval=1800'
                            for k,v in members.items())
         text = self.sr_config.decode().replace('Auto = url-test', 'Auto = select, 地区-日本\n' + groups)
         uris = self.sr_plain.splitlines() + [b'vless://id@e.example:443#tokyo-1']
+        if retired:
+            uris = uris[:3]
         full = yaml.safe_dump(profile).encode()
         header = (stash_refresh.MARKER + stash_refresh.update_url('stash', self.cfg['url']) + '\n').encode()
         profile['proxies'][0]['auth'] = profile['proxies'][0].pop('password')
@@ -230,7 +236,7 @@ class VariantAndLkgTests(unittest.TestCase):
         return {'clash.yaml': full, 'stash-modern.yaml': modern, 'stash-legacy.yaml': header + yaml.safe_dump(profile).encode(),
                 'shadowrocket.txt': b'\n'.join(uris), 'shadowrocket-config.conf': text.encode(),
                 'shadowrocket-jp.txt': b'\n'.join(uris[:2] + uris[4:]), 'shadowrocket-us.txt': uris[2],
-                'shadowrocket-tw.txt': uris[3]}
+                **({} if retired else {'shadowrocket-tw.txt': uris[3]})}
 
     def test_per_country_membership_disallows_duplicates_mixed_or_incomplete_sources(self):
         matrix = self._matrix()

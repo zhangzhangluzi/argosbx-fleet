@@ -131,7 +131,7 @@ def _collect_backup(root='/', now=None):
             capture(folder / 'manifest.json', 'srv/argosbx/sub-lkg/active/manifest.json')
         metadata['unified_layout'] = 'generation' if folder != unified else 'legacy-flat'
         for name in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml', 'shadowrocket.txt',
-                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt', 'shadowrocket-tw.txt'):
+                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt'):
             capture(folder / name, 'srv/argosbx/sub-lkg/active/' + name)
         if folder != unified and str(active.readlink()) != target:
             raise ValueError('unified generation changed during backup')
@@ -220,7 +220,7 @@ def _backup_coverage(files):
                     k: hashlib.sha256(v).hexdigest() for k, v in unified.items()}:
                 raise ValueError('统一订阅备份代次校验失败')
         for name in ('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml', 'shadowrocket.txt',
-                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt', 'shadowrocket-tw.txt'):
+                     'shadowrocket-config.conf', 'shadowrocket-jp.txt', 'shadowrocket-us.txt'):
             checked_variant(unified[name], Path(name).stem, {})
     if seven or 'seven_created_at' in metadata:
         seven_lkg.validate_snapshot_headers(json.loads(seven.pop(seven_lkg.HEADERS_FILENAME)))
@@ -257,7 +257,7 @@ def _backup_recovery(files, coverage):
     problems = []
     if metadata.get('schema') != 2:
         problems.append('backup_manifest')
-    if not coverage['unified_manifest'] or coverage['unified'] != 8 or manifest.get('schema') != 1:
+    if not coverage['unified_manifest'] or coverage['unified'] != len(drill.UNIFIED_NAMES) or manifest.get('schema') != 1:
         problems.append('unified')
     if coverage['seven'] != len(seven_lkg.VARIANTS):
         problems.append('seven')

@@ -17,7 +17,7 @@ from storage import atomic, lock, save
 BASE = frozenset(('clash.yaml', 'stash-modern.yaml', 'stash-legacy.yaml',
                   'shadowrocket.txt', 'shadowrocket-config.conf'))
 PUBLIC = Path('/srv/argosbx/sub-lkg')
-PUBLIC_FILES = BASE | {'shadowrocket-' + cc + '.txt' for cc in ('jp', 'us', 'tw')}
+PUBLIC_FILES = BASE | {'shadowrocket-' + cc + '.txt' for cc in ('jp', 'us')}
 RECEIPT = 'publication.json'
 GEN = re.compile(r'gen-[a-zA-Z0-9_-]{8,48}\Z')
 MAX_BODY = 512 * 1024
@@ -84,7 +84,7 @@ def _fsync(path):
 
 
 def _caddy_verified(slot, data):
-    """Read all eight files under the actual service identity, without emitting credentials."""
+    """Read the published files under the actual service identity, without emitting credentials."""
     if set(data['files']) != PUBLIC_FILES:
         return False
     checks = ''.join(f'{digest}  {slot / name}\n' for name, digest in data['files'].items())

@@ -109,9 +109,9 @@ def _projection(scope, original, ad_url, hosts):
     modern = yaml.safe_load(original['stash-modern'])
     old = {p['name'] for p in yaml.safe_load(original['stash-legacy'])['proxies']}
     region = scope == 'seven'
-    areas = recovery.seven.REGIONS if region else ('地区-日本', '地区-美国', '地区-台湾')
+    areas = recovery.seven.REGIONS if region else ('地区-日本', '地区-美国')
     groups = {g['name']: g['proxies'] for g in modern['proxy-groups'] if g['name'] in areas}
-    prefixes = tuple(prefix for _, prefix in recovery.seven.REGION_PREFIXES) + ('tokyo-',)
+    prefixes = tuple(prefix for _, prefix in recovery.seven.REGION_PREFIXES)
     policy = original['shadowrocket-config'].decode()
     china, = [line.split(',')[1] for line in policy.splitlines()
               if line.startswith('DOMAIN-SET,') and '/rules/geo/' in line]

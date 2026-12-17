@@ -40,6 +40,19 @@ jobs:
       - run: python -m pip install PyYAML==6.0.2
       - run: python -B -m unittest discover -s tests -v
       - run: node --test tests/test_bestcf_chain.cjs tests/test_bestcf_pages.cjs tests/test_ha_guard.cjs
+      - name: Exercise Concord HTTP MRS loading on loopback
+        run: |
+          case "$(uname -m)" in
+            aarch64) sha=b0262ae8cb566a271b1ba92932c41fe6aed8799af6a22471bd5d47bb41a922a6 ;;
+            x86_64) sha=37e26a3c11c7ab8f7a0696561b5fca315f954bd4b8595209df9173caf75c740b ;;
+            *) exit 1 ;;
+          esac
+          core="$RUNNER_TEMP/concord"
+          curl -fsSL --max-time 90 --retry 2 "https://github.com/concord-net/concord/releases/download/v0.1.0%2B3/concord-v0.1.0.3-$(uname -m)-unknown-linux-gnu" -o "$core"
+          echo "$sha  $core" | sha256sum -c -
+          chmod 700 "$core"
+          curl -fsSL --max-time 30 --retry 2 --max-filesize 4194304 https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs -o "$RUNNER_TEMP/cn.mrs"
+          python concord_check.py "$RUNNER_TEMP/cn.mrs" --binary "$core"
       - run: python release.py dist
       - name: Blank server and native protocol acceptance
         run: |

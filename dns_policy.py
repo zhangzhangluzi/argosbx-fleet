@@ -252,7 +252,7 @@ def harden_config(original, client, hosts=None, tailscale=None):
         update_clash_remote_access(config)
     merge_lan_dns(dns)
     config['rules'] = prioritize_lan_direct(config['rules'])
-    return update_profile_policy(config, client)
+    return apply_download_policy(update_profile_policy(config, client), client)
 
 
 def shadowrocket_play_policy(content):
@@ -331,4 +331,37 @@ def harden_shadowrocket(original, hosts=None, tailscale=None, ads_url=None, chin
         lines = [s for s in result[start:end].splitlines() if s.strip()
                  and s.split('=', 1)[0].strip() not in node_hosts]
         result = result[:start] + '\n' + ''.join(s + '\n' for s in lines) + host_section[len('[Host]\n'):] + result[end:]
-    return update_shadowrocket_policy(result)
+    return kuku_shadowrocket(update_shadowrocket_policy(result))
+
+KUKU_RULE = 'DOMAIN-SUFFIX,kukuvm.com,DIRECT'
+DOWNLOAD = '规则下载'
+DOWNLOAD_JS = """config['proxy-groups'].push({name:'规则下载',type:'fallback',hidden:true,proxies:['日常线路','DIRECT'],url:config['rule-providers']['国内IP'].url,interval:1800,lazy:false,timeout:5000});"""
+
+
+def kuku_routes(rules):
+    rules = [r for r in rules if not r.startswith('DOMAIN-SUFFIX,kukuvm.com,')]
+    pos = next((i for i,r in enumerate(rules) if r.startswith(('RULE-SET,广告域名,','DOMAIN-SET,','FINAL,','MATCH,'))),len(rules))
+    return rules[:pos]+[KUKU_RULE]+rules[pos:]
+
+
+def apply_download_policy(config, client):
+    config['rules'] = kuku_routes(config['rules'])
+    config['dns']['nameserver-policy']['+.kukuvm.com'] = [
+        url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
+    if client == 'clash':
+        from concord_check import LIMIT
+        providers = config.get('rule-providers', {})
+        for key in ('国内域名', '国内IP', '广告域名'):
+            if key in providers:
+                providers[key]['proxy'] = DOWNLOAD
+        if '国内域名' in providers:
+            providers['国内域名']['size-limit'] = LIMIT
+    return config
+
+
+def kuku_shadowrocket(content):
+    header, sep, rest = content.partition('[Rule]\n')
+    if not sep:
+        raise ValueError('Missing Shadowrocket Rule section')
+    rules, tail, other = rest.partition('\n[')
+    return header + sep + '\n'.join(kuku_routes(rules.split('\n'))) + tail + other

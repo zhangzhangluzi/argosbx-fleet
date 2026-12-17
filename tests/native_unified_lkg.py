@@ -17,10 +17,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='unified-drill-') as tmp:
         base = Path(tmp)
         cache, src = base/'public', base/'stage'
-        data = {k:k.encode() for k in u.BASE | {'shadowrocket-tw.txt','shadowrocket-jp.txt','shadowrocket-us.txt'}}
+        data = {k:k.encode() for k in u.PUBLIC_FILES}
         now = int(time.time())
         u.stage(src,data,'a'*32,now)
-        assert u.sync(src,cache)['synced']==8
+        assert u.sync(src,cache)['synced']==7
         with socket.socket() as listener:
             listener.bind(('127.0.0.1',0))
             port=listener.getsockname()[1]
@@ -47,7 +47,7 @@ def main():
                 ('stash','Stash','stash-modern.yaml'),('stash','Stash/3.6.0','stash-modern.yaml'),
                 ('shadowrocket','Shadowrocket','shadowrocket.txt'),
                 ('shadowrocket-config','Shadowrocket','shadowrocket-config.conf'),
-                *((f'shadowrocket-{cc}','Shadowrocket',f'shadowrocket-{cc}.txt') for cc in ('us','jp','tw'))):
+                *((f'shadowrocket-{cc}','Shadowrocket',f'shadowrocket-{cc}.txt') for cc in ('us','jp'))):
                 result=request(port,'/valid?format='+fmt,agent)
                 assert result==(200,'lkg-cache',data[asset]),(fmt,agent,result)
                 if fmt=='stash':

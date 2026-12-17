@@ -104,8 +104,8 @@ rule-providers:
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/cn.mrs
     path: ./rules/ti-cn-domain.mrs
     interval: 86400
-    proxy: 日常线路
-    size-limit: 2097152
+    proxy: 规则下载
+    size-limit: 16777216
   国内IP:
     type: http
     behavior: ipcidr
@@ -113,7 +113,7 @@ rule-providers:
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.mrs
     path: ./rules/ti-cn-ip.mrs
     interval: 86400
-    proxy: 日常线路
+    proxy: 规则下载
     size-limit: 1048576
   广告域名:
     type: http
@@ -122,5 +122,5 @@ rule-providers:
     url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ads-all.mrs
     path: ./rules/ti-ads.mrs
     interval: 86400
-    proxy: 日常线路
+    proxy: 规则下载
     size-limit: 1048576

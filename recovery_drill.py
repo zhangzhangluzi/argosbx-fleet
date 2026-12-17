@@ -20,7 +20,7 @@ import subscription_health as health
 import unified_lkg
 from storage import save
 
-COUNTRIES = {'jp': ['JP-', 'tokyo-'], 'us': ['US-'], 'tw': ['TW-']}
+COUNTRIES = {'jp': ['JP-'], 'us': ['US-']}
 PROVIDERS = {'广告域名': 'ads', '国内域名': 'cn-domain', '国内IP': 'cn-ip'}
 UNIFIED_NAMES = unified_lkg.BASE | {f'shadowrocket-{cc}.txt' for cc in COUNTRIES}
 

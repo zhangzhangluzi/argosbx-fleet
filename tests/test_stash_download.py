@@ -83,6 +83,12 @@ SCRIPT
                         self.assertEqual(group['interval'],interval)
                         self.assertEqual(group['tolerance'],100)
                         self.assertTrue(group['lazy'])
+                    elif group['type']=='fallback':
+                        self.assertTrue(ua.startswith('FlClash'))
+                        self.assertTrue(group['hidden'])
+                        self.assertEqual(group['proxies'], ['日常线路','DIRECT'])
+                        self.assertEqual(group['interval'],1800)
+                        self.assertEqual(group['url'], value['rule-providers']['国内IP']['url'])
                     elif ua.startswith('Stash'):
                         self.assertEqual(group['interval'],-1)
                     else:self.assertNotIn('interval',group)

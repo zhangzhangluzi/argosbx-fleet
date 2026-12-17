@@ -227,6 +227,10 @@ def verify_scope(settings, api, snapshot, prefix, names):
         profile = yaml.safe_load(read(fmt, ua))
         check_profile(profile)
         ad_rules.check_profile(profile, fmt)
+        if fmt == 'clash' and names:
+            import concord_profile
+            if concord_profile.BINARY.is_file():
+                concord_profile.preflight(profile)
         check_blocks(profile['rules'], ad_rules.AD_RULE, domains)
         ad_rules.check_console_samples(profile['rules'], ad_rules.AD_RULE, domains)
         provider = profile['rule-providers']['广告域名']
@@ -366,3 +370,27 @@ if __name__ == '__main__':
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         print('广告规则维护失败，' + message, file=sys.stderr)
         raise SystemExit(1)
+
+
+def upgrade_download_template(before, fmt):
+    """Migrate an existing unified or regional Sub-Store file without replacing its sources."""
+    from dns_policy import apply_download_policy, kuku_shadowrocket, DOWNLOAD_JS
+    value = copy.deepcopy(before)
+    if fmt == 'shadowrocket-config' and not value.get('process'):
+        value['content'] = kuku_shadowrocket(value['content'])
+        return value
+    args = value['process'][0]['args']
+    script = args['content']
+    if fmt == 'shadowrocket-config':
+        script = patch_shadowrocket_literal(script, 'DOMAIN-SUFFIX,jp.larksuite.com,DIRECT', kuku_shadowrocket)
+    elif fmt in ('clash','stash'):
+        script = patch_literal(script, 'const config=', lambda c: apply_download_policy(c, fmt))
+        if fmt == 'clash' and DOWNLOAD_JS not in script:
+            marker = 'input.$content='
+            if script.count(marker) != 1 or '规则下载\',type:' in script:
+                raise ValueError('Unexpected download group or output marker')
+            script = script.replace(marker, DOWNLOAD_JS+'\n '+marker)
+    else:
+        raise ValueError('Unknown template')
+    args['content'] = script
+    return value

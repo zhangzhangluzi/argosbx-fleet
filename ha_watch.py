@@ -19,7 +19,7 @@ import subscription_health as health
 
 MIN_LIFE = 15 * 60
 MIN_TLS = 3 * 86400
-MIN_COUNTS = {'JP-': 1, 'US-': 1, 'TW-': 1, 'tokyo-': 1}
+MIN_COUNTS = {'JP-': 1, 'US-': 1}
 FAILURES = {'network', 'timeout', 'server_error'}
 NETWORK = {errno.ECONNREFUSED, errno.ECONNRESET, errno.ETIMEDOUT, errno.ENETUNREACH,
            errno.EHOSTUNREACH, errno.ECONNABORTED, errno.EPIPE}

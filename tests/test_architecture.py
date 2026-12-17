@@ -30,12 +30,12 @@ class ArchitectureTests(unittest.TestCase):
         self.assertNotIn(self.original,json.dumps(rows))
         for bad in (dict(url=self.primary),dict(url=self.original+'&extra=1'),dict(variant='original-clash'),dict(timeout=20)):
             with self.assertRaises(ValueError):paired.remote_round(self.config,{**r,**bad})
-        self.assertIn('shadowrocket-tw',paired.FORMATS)
-        self.assertEqual(len(paired.FORMATS),10)
+        self.assertNotIn('shadowrocket-tw',paired.FORMATS)
+        self.assertEqual(len(paired.FORMATS),9)
 
     def test_approved_country_queries_and_explicit_host(self):
-        r={'batch':self.batch,'variant':'shadowrocket-tw',
-           'url':self.primary.replace('format=clash','format=shadowrocket-tw')}
+        r={'batch':self.batch,'variant':'shadowrocket-jp',
+           'url':self.primary.replace('format=clash','format=shadowrocket-jp')}
         with patch.object(paired,'measure_variant',return_value={}) as mock:
             paired.remote_round(self.config,r)
             self.assertEqual(mock.call_count,3)

@@ -51,15 +51,15 @@ class StandbyTests(unittest.TestCase):
         self.assertTrue(report['temporary_certificate'])
         self.assertEqual(report['host_sni_verified'], 2)
         self.assertEqual(report['host_sni_mismatch_denied'], 1)
-        self.assertEqual(report['unified_formats'], 8)
+        self.assertEqual(report['unified_formats'], 7)
         self.assertEqual(report['seven_formats'], 6)
         self.assertEqual(report['public_assets_verified'], 4)
         self.assertEqual(report['domain_sets_verified'], 2)
         for key in ('invalid_denied', 'missing_denied', 'revoked_denied'):
-            self.assertEqual(report[key], 16)
+            self.assertEqual(report[key], 15)
         for key in ('production_certificate_verified', 'live_authorization_verified', 'takeover_ready'):
             self.assertFalse(report[key])
-        self.assertEqual(len(connections), 20 + 1 + 16 * 3)
+        self.assertEqual(len(connections), 19 + 1 + 15 * 3)
         self.assertEqual(len(set(connections)), 1)
         for text in ('fixture.invalid', 'private-', 'https://', 'Bearer'):
             self.assertNotIn(text, repr(report))

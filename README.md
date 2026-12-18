@@ -70,7 +70,7 @@ python3 servers.py publish
 
 已有独立维护的真实来源可在 0600 清单的 `subscription.protected_sources` 中登记为 `{源名称: 对象 SHA-256}`。摘要由新版发布器的 `servers.digest()` 对同一后端 `get(config, 'sub', name)` 的原生 API 对象计算，清单只保存引用。接管时保留现有来源顺序和处理器。先验证临时对象的三个客户端导出、国家入口和全部受保护节点，再核对原集合和摘要。线上来源缺失、存在未登记成员或对象漂移时停止。改变成员或策略需先核对线上差异并作为单独的发布迁移处理。
 
-受保护来源可在私有清单的 `subscription.protected_countries` 登记国家订阅。以台湾为例，`{"TW":{"label":"台湾","sources":["example-tw"],"node_prefixes":["TW"]}}` 使用已经登记在 `protected_sources` 的来源，并引用现有节点的命名首段。发布先验证同一来源的候选配置，再补齐 `shadowrocket-tw`，沿用原统一地址的 `format=shadowrocket-tw`。已有同成员的正式集合会继续使用现行处理器，成员发生意外变化时发布停止。初始化新机时 cloudflared 固定使用 2026.12.1 的校验资产。
+受保护来源可在私有清单的 `subscription.protected_countries` 登记国家订阅。以台湾为例，`{"TW":{"label":"台湾","sources":["example-tw"],"node_prefixes":["TW"]}}` 使用已经登记在 `protected_sources` 的来源，并引用现有节点的命名首段。发布先验证同一来源的候选配置，再补齐 `shadowrocket-tw`，沿用原统一地址的 `format=shadowrocket-tw`。已有同成员的正式集合会继续使用现行处理器，成员发生意外变化时发布停止。初始化新机时 cloudflared 固定使用 2026.12.2 的校验资产。
 
 Sub-Store 的 `/download/collection/all` 和单服务器导出按客户端返回完整配置。FlClash 使用 Clash 模板，Stash 使用包含分组、分流、DNS 和去广告的 Stash 模板。可用 `target=Stash` 指定格式，URL 路径中的目标优先于查询参数和 User-Agent。原统一订阅 `all` 的通用下载和 `/api/file/stash` 对所有 Stash 版本交付同一份完整配置，包含 XHTTP 和 VLESS Encryption。Stash 3.4/3.5 无法使用 XHTTP。单机和独立七地区订阅继续按版本使用兼容集合，分组随实际节点重建。Stash 文件响应保留 YAML 类型、`Vary: User-Agent` 和 `Cache-Control: private, no-store`。[Stash 官方协议说明](https://stash.wiki/proxy-protocols/proxy-types#xhttp)
 

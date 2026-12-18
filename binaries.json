@@ -11,22 +11,22 @@
   },
   "sing-box": {
     "amd64": {
-      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz",
-      "sha256": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33"
+      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-amd64.tar.gz",
+      "sha256": "735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef"
     },
     "arm64": {
-      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-arm64.tar.gz",
-      "sha256": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505"
+      "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box-1.14.10-linux-arm64.tar.gz",
+      "sha256": "93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578"
     }
   },
   "cloudflared": {
     "amd64": {
-      "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-amd64",
-      "sha256": "0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657"
+      "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64",
+      "sha256": "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     },
     "arm64": {
-      "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.1/cloudflared-linux-arm64",
-      "sha256": "b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9"
+      "url": "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64",
+      "sha256": "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947"
     }
   },
   "caddy": {

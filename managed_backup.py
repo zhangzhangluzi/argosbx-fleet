@@ -25,6 +25,7 @@ paths=set()
 for glob in ('root/agsbx/*.json','root/agsbx/*.key','root/agsbx/*.crt','root/agsbx/*.yaml',
              'root/agsbx/sbargotoken.log','root/argo-migration/cf-tunnel.token',
              'root/.ssh/authorized_keys','etc/ssh/sshd_config','etc/ssh/sshd_config.d/*.conf',
+             'etc/argosbx-six-regions','etc/argosbx-t26-standard',
              'etc/argosbx*/**/*','etc/caddy-sub/**/*','var/lib/argosbx-ha/authority.json',
              'etc/sysctl.d/*argo*.conf'):
     paths.update(Path('/').glob(glob))
@@ -84,8 +85,14 @@ def material(config):
 
 
 def check_nodes(files):
+    modes = []
     for host in ('jp','us'):
         root='remote/nodes/'+host+'/'
+        flags = tuple(root + 'etc/' + name in files for name in
+                      ('argosbx-six-regions', 'argosbx-t26-standard'))
+        if flags == (False, True):
+            raise ValueError('inconsistent node region flags')
+        modes.append(flags)
         for item in ['root/agsbx/xr.json','root/agsbx/sb.json','root/agsbx/xr-xhttp.json',
                      'etc/argosbx-ha/'+('watch.json' if host=='jp' else 'push.json')]:
             if not json.loads(files[root+item]):
@@ -94,6 +101,40 @@ def check_nodes(files):
                      'root/argo-migration/cf-tunnel.token' if host=='jp' else 'root/agsbx/sbargotoken.log']:
             if not files[root+item].strip():
                 raise ValueError('missing node recovery material')
+    if modes[0] != modes[1]:
+        raise ValueError('node region modes differ')
+
+
+def configuration_fingerprint(inventory, node_files, database_digest):
+    """Detect protected configuration changes without recording any credentials."""
+    if not re.fullmatch(r'[a-f0-9]{64}', database_digest):
+        raise ValueError('invalid database digest')
+    digest = hashlib.sha256()
+    entries = {'local/servers.json': inventory if isinstance(inventory, bytes) else Path(inventory).read_bytes()}
+    entries.update({k: v for k, v in node_files.items()
+                    if k.startswith('remote/nodes/') and not k.endswith('.lock')})
+    for name, body in sorted(entries.items()):
+        digest.update(name.encode() + b'\0' + hashlib.sha256(body).digest())
+    digest.update(b'sub-store\0' + bytes.fromhex(database_digest))
+    return digest.hexdigest()
+
+
+def live_fingerprint(config, inventory):
+    files = material(config)
+    code = ("import hashlib,pathlib;print(hashlib.sha256("
+            "pathlib.Path('/var/lib/sub-store/sub-store.json').read_bytes()).hexdigest())")
+    for args in lease.ssh_candidates(config, config['coordinator']):
+        lease.ensure_owned()
+        try:
+            result = subprocess.run(args + ['python3 -B -c ' + shlex.quote(code)],
+                                    capture_output=True, text=True, timeout=30)
+            if result.returncode == 0:
+                return configuration_fingerprint(inventory, files, result.stdout.strip())
+            if result.returncode != 255:
+                raise ValueError('coordinator database fingerprint unavailable')
+        except subprocess.TimeoutExpired:
+            continue
+    raise ValueError('coordinator database fingerprint unavailable')
 
 
 def run(config, inventory, *, force=False):
@@ -107,7 +148,8 @@ def run(config, inventory, *, force=False):
     with storage.lock(root/'.managed.lock',timeout=4):
         previous=json.loads(status.read_bytes()) if status.exists() else {}
         now=dt.datetime.now()
-        if not force and verified_today(inventory):
+        if (not force and verified_today(inventory) and previous.get('fingerprint')
+                and previous['fingerprint'] == live_fingerprint(config, inventory)):
             return 'already verified'
         name=now.strftime('managed-%Y%m%d-%H%M%S-')+os.urandom(4).hex()+'.enc'
         target=root/name
@@ -119,14 +161,18 @@ def run(config, inventory, *, force=False):
             files,digest,schema=fleetctl._open_backup(path,key)
             check_nodes(files)
             if schema!=3:raise ValueError('invalid schema')
+            fingerprint = configuration_fingerprint(files['local/servers.json'], files,
+                hashlib.sha256(files['remote/var/lib/sub-store/sub-store.json']).hexdigest())
             week=now.strftime('%G-%V')
             if force or previous.get('drill')!=week:
                 trial=standby_bundle.rehearse(path,config=inventory,passphrase_file=key)
                 if not trial['local']['tls']['passed'] or not trial['local']['scratch_removed']:
                     raise ValueError('restore drill failed')
+            if fingerprint != live_fingerprint(config, inventory):
+                raise ValueError('configuration changed during backup')
             os.replace(path,target)
         names={p.name for p in root.iterdir() if PATTERN.fullmatch(p.name)}
-        retire=sorted(names-keep_names(names)-{name})
+        retire=[] if force else sorted(names-keep_names(names)-{name})
         code='name='+repr(name)+'\ndigest='+repr(digest)+'\nretire='+repr(retire)+'\n'+MIRROR
         for host in ('jp','us'):
             lease.ensure_owned()
@@ -134,7 +180,8 @@ def run(config, inventory, *, force=False):
                            input=target.read_bytes(),check=True,timeout=90)
         for old in retire:
             (root/old).unlink()
-        report=dict(file=name,date=str(now.date()),drill=week,sha256=digest,members=len(files),mirrors=2)
+        report=dict(file=name,date=str(now.date()),drill=week,sha256=digest,members=len(files),
+                    mirrors=2,fingerprint=fingerprint)
         storage.save(status,report)
         return report
 
@@ -153,8 +200,6 @@ def verified_today(inventory):
 
 if __name__=='__main__':
     try:
-        if '--force' not in sys.argv and verified_today(fleet.DEFAULT):
-            sys.exit(0)
         with lease.coordinator(config:=fleet.read()):
             print(json.dumps(run(config,fleet.DEFAULT,force='--force' in sys.argv)),flush=True)
     except Exception as error:

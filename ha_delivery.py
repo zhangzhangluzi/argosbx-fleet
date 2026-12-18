@@ -149,7 +149,7 @@ def _route(settings, host, uri, agent):
     _allow(args.keys() <= {'target', 'platform', 'only'} and not {'target', 'platform'} <= args.keys())
     target = args.get('target', args.get('platform', '')).lower()
     if 'only' in args:
-        _allow(args['only'] == 'jpself' and target in ('', 'uri', 'shadowrocket'))
+        _allow(payload.SELF in payload.BASE and args['only'] == 'jpself' and target in ('', 'uri', 'shadowrocket'))
         return payload.SELF, 'collection', digest
     if not target:
         fmt = _auto(agent, 'raw', False)

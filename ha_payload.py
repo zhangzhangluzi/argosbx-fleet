@@ -38,6 +38,10 @@ BASE = ({'unified/' + name for name in unified_lkg.PUBLIC_FILES}
         | {HEADERS, SELF, 'assets/unified.list', 'assets/seven.list'})
 
 
+if recovery.seven.SIX_ONLY:
+    BASE.discard(SELF)
+
+
 def _sha(body):
     return hashlib.sha256(body).hexdigest()
 
@@ -164,6 +168,8 @@ def _check_extras(files, meta, requests):
         if len(body) > recovery.ad_rules.MAX_BYTES:
             raise ValueError('oversized ad list')
         check_sr_ads(body.decode())
+    if recovery.seven.SIX_ONLY:
+        return
     expected = recovery.seven.uri_members(files['seven/shadowrocket.txt'])[recovery.seven.JAPAN]
     observed = recovery.seven.uri_members(files[SELF])
     if (not expected or observed[recovery.seven.JAPAN] != expected
@@ -200,8 +206,9 @@ def _build(settings):
         raise ValueError('wrong ads share')
     for scope, target in requests.items():
         files['assets/' + scope + '.list'] = _get(target, recovery.ad_rules.MAX_BYTES)
-    query = urlencode({'token': tokens['collection'], 'target': 'URI', 'only': 'jpself'})
-    files[SELF] = _get(seven_lkg.COLLECTION + '?' + query, recovery.health.MAX_BODY)
+    if not recovery.seven.SIX_ONLY:
+        query = urlencode({'token': tokens['collection'], 'target': 'URI', 'only': 'jpself'})
+        files[SELF] = _get(seven_lkg.COLLECTION + '?' + query, recovery.health.MAX_BODY)
     _check_extras(files, meta, requests)
     if (initial != unified_lkg._generation(root) or folder != seven_lkg._generation(slot)
             or raw != recovery._read(db, seven_fallback.MAX_DATABASE)):

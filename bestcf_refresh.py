@@ -3,6 +3,8 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -32,8 +34,53 @@ HEALTH_CONFIG = Path('/etc/argosbx-fleet/subscription-health.json')
 MAX_BODY = 8 * 1024 * 1024
 JAPAN = '地区-日本自建'
 REGIONS = tuple('地区-' + label for label in ('香港', '台湾', '新加坡', '日本', '美国', '韩国', '日本自建'))
+# The historical collection slug is also used for installations with T26 retired.
+SIX_ONLY = Path('/etc/argosbx-six-regions').is_file()
+if SIX_ONLY:
+    REGIONS = tuple(region for region in REGIONS if region != JAPAN)
 REGION_PREFIXES = tuple(zip(REGIONS, ('HK-', 'TW-', 'SG-', 'JP-', 'US-', 'KR-')))
 JAPAN_HOST = bestcf_source.JAPAN_HOST
+STANDARD = '地区-日本Ⅱ'
+if SIX_ONLY and Path('/etc/argosbx-t26-standard').is_file():
+    REGIONS += (STANDARD,)
+    REGION_PREFIXES += ((STANDARD, 'T26-'),)
+
+_REGION_MODE = ContextVar('fleet_recovery_region_mode', default=None)
+REGION_MODES = ('legacy', 'six', 'standard')
+
+
+def current_region_mode():
+    override = _REGION_MODE.get()
+    if override is not None:
+        return override
+    return 'standard' if SIX_ONLY and STANDARD in REGIONS else 'six' if SIX_ONLY else 'legacy'
+
+
+def region_names():
+    mode = _REGION_MODE.get()
+    if mode is None:
+        return REGIONS
+    base = tuple('地区-' + label for label in ('香港', '台湾', '新加坡', '日本', '美国', '韩国'))
+    return base + ((JAPAN,) if mode == 'legacy' else (STANDARD,) if mode == 'standard' else ())
+
+
+def region_prefixes():
+    if _REGION_MODE.get() is None:
+        return REGION_PREFIXES
+    base = tuple(zip(region_names()[:6], ('HK-', 'TW-', 'SG-', 'JP-', 'US-', 'KR-')))
+    return base + (((STANDARD, 'T26-'),) if current_region_mode() == 'standard' else ())
+
+
+@contextmanager
+def use_region_mode(mode):
+    if mode not in REGION_MODES:
+        raise ValueError('invalid region mode')
+    token = _REGION_MODE.set(mode)
+    try:
+        yield
+    finally:
+        _REGION_MODE.reset(token)
+
 
 
 class RefreshError(ValueError):
@@ -85,7 +132,7 @@ def check_partition(members, variant, nodes=None):
     if nodes:
         # Historical chain exports also have internal dialers. Only allow
         # dialers actually used by a verified Japan chain, never prefix alone.
-        dialers = {nodes[name].get('dialer-proxy') for name in members[JAPAN]}
+        dialers = {nodes[name].get('dialer-proxy') for name in members.get(JAPAN, ())}
         unassigned = {n for n in unassigned if not (n.startswith('CF入口-') and n in dialers)}
     overlap = sum(count > 1 for count in seen.values())
     if unassigned or overlap:
@@ -94,12 +141,28 @@ def check_partition(members, variant, nodes=None):
 
 
 def regions_of(nodes, groups, variant):
-    members = {region: members_of(region, groups, nodes) for region in REGIONS}
+    members = {region: members_of(region, groups, nodes) for region in region_names()}
     check_partition(members, variant, nodes)
     return members
 
 
 def check_japan(nodes, groups, *, stash=False):
+    if JAPAN not in region_names():
+        if STANDARD in region_names():
+            for name in members_of(STANDARD, groups, nodes):
+                row = nodes[name]
+                if (not name.startswith('T26-T-') or row.get('type') != 'vless'
+                        or row.get('network') != 'ws' or not row.get('tls')
+                        or row.get('dialer-proxy') or row.get('underlying-proxy')
+                        or (row.get('servername') or row.get('sni')) not in (JAPAN_HOST, 't26.yungu.ccwu.cc')
+                        or row.get('ws-opts', {}).get('headers', {}).get('Host') != (row.get('servername') or row.get('sni'))):
+                    raise RefreshError('invalid-standard-source')
+        if JAPAN in groups or any((JAPAN_HOST in str(row) and not (
+                STANDARD in region_names() and name in groups[STANDARD]['proxies'])) or 'JP-T-v4-CF-自建-' in name
+                                  for name, row in nodes.items()):
+            raise RefreshError('retired-source-present')
+        regions_of(nodes, groups, 'six-region')
+        return 0, 0
     entries = {name for name in nodes if name.startswith('CF入口-')}
     exits = [nodes[name] for name in members_of(JAPAN, groups, nodes)]
     if groups[JAPAN].get('interval') != 1800:
@@ -164,9 +227,11 @@ def fingerprint(key, value):
     return hmac.new(key, raw, hashlib.sha256).hexdigest()
 
 
-def observation(nodes, groups, key):
+def observation(nodes, groups, key, *, prior=False):
     observed = {}
-    for group in REGIONS:
+    for group in region_names():
+        if prior and group == STANDARD and group not in groups:
+            continue
         observed[group] = [
             [fingerprint(key, name), fingerprint(key, {k: nodes[name].get(k) for k in (
                 'server', 'port', 'type', 'network', 'servername', 'ws-opts', 'dialer-proxy')})]
@@ -213,7 +278,9 @@ def policy_members(body, *, strict=True):
     groups = {}
     for line in section.splitlines():
         name, _, entries = line.partition(' = ')
-        if name not in REGIONS:
+        if name == JAPAN and JAPAN not in region_names():
+            raise RefreshError('retired-policy-present')
+        if name not in region_names():
             continue
         if name in groups:
             raise RefreshError('duplicate-group', region=name)
@@ -234,14 +301,18 @@ def uri_members(body, *, strict=True):
     lines, names = decode_uri_lines(body)
     if not all(names) or len(names) != len(set(names)):
         raise RefreshError('invalid-or-duplicate-uri-node')
-    members = {region: {} for region in REGIONS}
+    members = {region: {} for region in region_names()}
     for line, name in zip(lines, names):
         url = urlsplit(line)
         options = parse_qs(url.query) if url.scheme == 'vless' else {}
-        if JAPAN_HOST in options.get('sni', ()) or JAPAN_HOST in options.get('host', ()):
+        if STANDARD in members and name.startswith('T26-T-'):
+            members[STANDARD][name] = line
+        elif JAPAN_HOST in options.get('sni', ()) or JAPAN_HOST in options.get('host', ()):
+            if JAPAN not in members:
+                raise RefreshError('retired-uri-present')
             members[JAPAN][name] = line
         else:
-            for group, prefix in REGION_PREFIXES:
+            for group, prefix in region_prefixes():
                 if name.startswith(prefix):
                     members[group][name] = line
                     break
@@ -271,12 +342,12 @@ def compare_formats(nodes, groups, bodies):
                 for region, names in reference.items()
             }
             actual = {
-                region: {name: yaml_endpoint(exported[name]) for name in members[region]} for region in REGIONS
+                region: {name: yaml_endpoint(exported[name]) for name in members[region]} for region in region_names()
             }
         elif variant == 'shadowrocket-config':
             policy = policy_members(body)
             expected = {region: dict.fromkeys(names) for region, names in reference.items()}
-            actual = {region: dict.fromkeys(policy.get(region, ())) for region in REGIONS}
+            actual = {region: dict.fromkeys(policy.get(region, ())) for region in region_names()}
         else:
             try:
                 exported = uri_members(body)
@@ -290,7 +361,7 @@ def compare_formats(nodes, groups, bodies):
         results[variant] = {
             region: compare_members(expected[region], actual[region], endpoints=variant != 'shadowrocket-config',
                                     aliases=variant == 'raw' and region == JAPAN)
-            for region in REGIONS
+            for region in region_names()
         }
     return results
 
@@ -306,7 +377,7 @@ def variant_counts(body, variant, *, strict=True):
             raise RefreshError('invalid-stash-version-policy')
         if strict:
             return {r: len(m) for r, m in regions_of(nodes, groups, variant).items()}
-        return {region: len(members_of(region, groups, nodes)) for region in REGIONS}
+        return {region: len(members_of(region, groups, nodes)) for region in region_names()}
     if variant == 'shadowrocket-config':
         return {r: len(m) for r, m in policy_members(body, strict=strict).items()}
     return {r: len(m) for r, m in uri_members(body, strict=strict).items()}
@@ -363,7 +434,7 @@ def capture_variants(body, state, token, expected, *, headers_out=None):
 
 
 def formats_consistency(comparisons):
-    regions = set(REGIONS)
+    regions = set(region_names())
     if (comparisons.keys() != seven_lkg.VARIANTS.keys() - {'clash'}
             or any(rows.keys() != regions for rows in comparisons.values())):
         return None
@@ -384,7 +455,7 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
     samples = {'clash': counts} if counts else {}
     samples.update({variant: {region: row['observed'] for region, row in rows.items()}
                     for variant, rows in comparisons.items()})
-    consistent = formats_consistency(comparisons) if counts.keys() == set(REGIONS) else None
+    consistent = formats_consistency(comparisons) if counts.keys() == set(region_names()) else None
     reference = old.get('reference')
     initialized = (reference is None and published and consistent is True
                    and all(counts[region] >= len(rows) for region, rows in previous.items() if region in counts))
@@ -398,6 +469,11 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
             previous_rows = latest.get(variant, {})
             latest[variant] = previous_rows.copy()
             for region, count in groups.items():
+                if region == STANDARD and region not in reference['counts'][variant]:
+                    # Add a baseline for the new source only after a verified publication.
+                    if not published or consistent is not True or count <= 0:
+                        continue
+                    reference['counts'][variant][region] = count
                 initial = reference['counts'][variant][region]
                 before = previous_rows.get(region, {})
                 previous_count = before.get('observed', count)
@@ -464,7 +540,7 @@ def delivery_probe(url, path, batch, agent, variant, expected, published):
             regions_of(nodes, groups, variant)
         else:
             counts = variant_counts(body, variant)
-            if not all(counts.get(region) for region in REGIONS):
+            if not all(counts.get(region) for region in region_names()):
                 raise RefreshError('incomplete-variant-regions')
             count = sum(counts.values())
         observed = digest
@@ -557,6 +633,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
     published = rendered = observation_failed = False
     publication_warning = None
     delivery = None
+    phase = 'read_state'
     with lock(history.with_suffix('.lock'), timeout=2):
         previous = json.loads(history.read_text()) if history.exists() else {}
         if cache is not None and owner is None:
@@ -568,13 +645,15 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             if cache is not None:
                 # last.json on older versions could contain a withheld candidate. Also
                 # recover from a crash between the directory exchange and history save.
+                phase = 'previous_snapshot'
                 previous_body = seven_lkg.published_clash(cache)
                 if previous_body is not None:
                     _, prior_nodes, prior_groups = profile(previous_body)
-                    previous['groups'] = observation(prior_nodes, prior_groups, key)
+                    previous['groups'] = observation(prior_nodes, prior_groups, key, prior=True)
                 elif not previous.get('published_batch'):
                     previous['groups'] = {}
-            if preferred_config is not None:
+            if current_region_mode() == 'legacy' and preferred_config is not None:
+                phase = 'preferred_source'
                 try:
                     preferred = bestcf_source.refresh(preferred_config)
                 except Exception as error:
@@ -585,7 +664,9 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                     checked_at=preferred['checked_at'])
             started = time.monotonic()
             metadata = {}
+            phase = 'substore_clash_fetch'
             body = fetch(token, headers_out=metadata) if cache is not None else fetch(token)
+            phase = 'clash_validation'
             _, nodes, groups = profile(body)
             entrances, exits = check_japan(nodes, groups)
             observed = observation(nodes, groups, key)
@@ -600,12 +681,14 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                 log('seven-region-drop', batch=batch, level='warning', changes=drops)
             if any(2 * row['after'] <= row['before'] for row in drops.values()):
                 raise RefreshError('material-node-drop', regions=list(drops))
-            if preferred_config is not None:
+            if current_region_mode() == 'legacy' and preferred_config is not None:
                 check_preferred(preferred, nodes, groups)
             if cache is not None:
                 headers = {'clash': metadata}
+                phase = 'other_formats_fetch'
                 bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers)
                 if original_stash_url is not None:
+                    phase = 'stash_update_validation'
                     validate_stash_updates(bodies, original_stash_url, token)
                 rendered = True
                 try:
@@ -616,6 +699,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                         error_type=type(error).__name__, **details)
                 consistent = formats_consistency(comparisons)
                 if consistent is True:
+                    phase = 'snapshot_publish'
                     publication_warning = seven_lkg.publish(cache, bodies, tokens, owner, headers=headers, batch=batch)
                     published = True
                     if publication_warning:
@@ -628,19 +712,26 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             else:
                 rendered = True
             if published or cache is None:
+                phase = 'history_save'
                 save(history, {'checked_at': int(time.time()), 'groups': observed,
                                'published_batch': batch if published else None})
             elif not history.exists():
                 save(history, {'checked_at': 0, 'groups': previous.get('groups', {})})
-        except (RefreshError, yaml.YAMLError):
+        except (RefreshError, yaml.YAMLError) as error:
+            log('seven-region-stage-failed', batch=batch, level='warning', stage=phase,
+                error_type=type(error).__name__)
             if cache is not None:
                 seven_lkg.mark_degraded(cache, owner)
+            raise
+        except Exception as error:
+            log('seven-region-stage-failed', batch=batch, level='warning', stage=phase,
+                error_type=type(error).__name__)
             raise
         finally:
             if probe_config is not None and token is not None:
                 source = {'path': 'sub-store', 'passed': bool(counts), 'batch': batch,
                           'renderer_complete': rendered, 'snapshot_published': published,
-                          'stage': 'profile' if counts else 'source_error'}
+                          'stage': 'profile' if counts else phase}
                 if counts:
                     source.update(nodes=len(nodes), elapsed_ms={'profile': source_ms})
                 try:
@@ -675,11 +766,14 @@ if __name__ == '__main__':
     try:
         cache = seven_lkg.ROOT if args.prime_lkg or seven_lkg.ROOT.is_dir() else None
         probe_config = HEALTH_CONFIG if cache is not None and HEALTH_CONFIG.is_file() else None
-        preferred_config = bestcf_source.CONFIG if bestcf_source.CONFIG.is_file() else None
+        preferred_config = bestcf_source.CONFIG if current_region_mode() == 'legacy' and bestcf_source.CONFIG.is_file() else None
         original = read_config(probe_config).get('original_stash_url') if probe_config else None
         entries, exits = refresh(cache=cache, probe_config=probe_config, preferred_config=preferred_config,
                                  original_stash_url=original)
-        print('Japan CF source refresh verified:', entries, 'entrances,', exits, 'nodes')
+        if current_region_mode() != 'legacy':
+            print('Aggregate refresh verified:', len(region_names()), 'groups')
+        else:
+            print('Japan CF source refresh verified:', entries, 'entrances,', exits, 'nodes')
     except RefreshError as error:
         log('seven-region-degraded', level='warning', **error.details)
         raise SystemExit(1)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic Japan CF source refresh
+Description=Periodic regional aggregate refresh
 
 [Timer]
 OnBootSec=5min

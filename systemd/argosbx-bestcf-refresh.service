@@ -1,5 +1,5 @@
 [Unit]
-Description=Refresh and validate Japan CF subscription sources
+Description=Refresh and validate regional aggregate subscriptions
 After=network-online.target sub-store.service
 
 [Service]

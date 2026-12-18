@@ -99,9 +99,9 @@ def _projection(scope, original, ad_url, hosts):
     modern = yaml.safe_load(original['stash-modern'])
     old = {p['name'] for p in yaml.safe_load(original['stash-legacy'])['proxies']}
     region = scope == 'seven'
-    areas = recovery.seven.REGIONS if region else ('地区-日本', '地区-美国')
+    areas = recovery.seven.region_names() if region else ('地区-日本', '地区-美国')
     groups = {g['name']: g['proxies'] for g in modern['proxy-groups'] if g['name'] in areas}
-    prefixes = tuple(prefix for _, prefix in recovery.seven.REGION_PREFIXES)
+    prefixes = tuple(prefix for _, prefix in recovery.seven.region_prefixes())
     policy = original['shadowrocket-config'].decode()
     china, = [line.split(',')[1] for line in policy.splitlines()
               if line.startswith('DOMAIN-SET,') and '/rules/geo/' in line]
@@ -111,8 +111,9 @@ def _projection(scope, original, ad_url, hosts):
         labels[area] = []
         for real_name in groups[area]:
             number = len(nodes) + 1
-            japan = area == recovery.seven.JAPAN
-            prefix = 'JP-' if japan else next(p for p in prefixes if real_name.startswith(p))
+            standard = area == recovery.seven.STANDARD
+            japan = area == recovery.seven.JAPAN or standard
+            prefix = 'T26-T-' if standard else 'JP-' if japan else next(p for p in prefixes if real_name.startswith(p))
             name = f'{prefix}drill-{number}'
             labels[area].append(name)
             node = {'type': 'vless', 'name': name, 'uuid': f'00000000-0000-4000-8000-{number:012d}',
@@ -241,7 +242,8 @@ def _receive(wire):
         raise ValueError('rehearsal too large')
     payload = json.loads(raw)
     files = {k: base64.b64decode(v, validate=True) for k, v in payload['files'].items()}
-    return {'verified_transfer': True, **_run(files, payload['hosts'], remote=True)}
+    with recovery.seven.use_region_mode(payload.get('region_mode', 'legacy')):
+        return {'verified_transfer': True, **_run(files, payload['hosts'], remote=True)}
 
 
 def receive():
@@ -261,7 +263,8 @@ def _send(config, target, files, hosts):
     args[1:1] = ['-F', '/dev/null', '-o', 'ForwardAgent=no', '-o', 'UpdateHostKeys=no',
                  '-o', 'ClearAllForwardings=yes', '-o', 'GlobalKnownHostsFile=/dev/null']
     command = "import sys;sys.path.insert(0,'/opt/argosbx-fleet/current');import standby_bundle;standby_bundle.receive()"
-    data = gzip.compress(_json({'hosts': hosts, 'files': {k: base64.b64encode(v).decode() for k,v in files.items()}}))
+    data = gzip.compress(_json({'hosts': hosts, 'region_mode': recovery.seven.current_region_mode(),
+                                'files': {k: base64.b64encode(v).decode() for k,v in files.items()}}))
     if len(data) > MAX_BUNDLE - 65:
         raise ValueError('rehearsal too large')
     process = subprocess.run(args + ['/usr/bin/python3 -IB -c ' + shlex.quote(command)],
@@ -279,16 +282,18 @@ def rehearse(backup, *, config, passphrase_file, send=None):
     try:
         settings = fleet.read(config)
         files, digest = _open(backup, passphrase_file)
-        stage = 'restricted projection'
-        bundle, hosts = _build(files, settings['subscription'])
-        del files
-        stage = 'local drill'
-        result = {'backup_sha256': digest, 'synthetic_nodes': True, 'takeover_ready': False,
-                  'local': _run(bundle, hosts), 'ssh_sent': False}
-        if send is not None:
-            stage = 'standby drill'
-            result.update(remote=_send(settings, send, bundle, hosts), ssh_sent=True)
-        return result
+        mode = fleetctl._backup_region_mode(files)
+        with recovery.seven.use_region_mode(mode):
+            stage = 'restricted projection'
+            bundle, hosts = _build(files, settings['subscription'])
+            del files
+            stage = 'local drill'
+            result = {'backup_sha256': digest, 'synthetic_nodes': True, 'takeover_ready': False,
+                      'local': _run(bundle, hosts), 'ssh_sent': False}
+            if send is not None:
+                stage = 'standby drill'
+                result.update(remote=_send(settings, send, bundle, hosts), ssh_sent=True)
+            return result
     except Exception as err:
         raise ValueError(f'rehearsal failed in {stage} ({type(err).__name__})') from None
 

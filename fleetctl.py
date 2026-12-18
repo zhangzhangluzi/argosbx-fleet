@@ -110,6 +110,14 @@ def _collect_backup(root='/', now=None):
         files['remote/' + (name or str(path.relative_to(root)))] = path.read_bytes()
 
     capture(db)
+    six = root / 'etc/argosbx-six-regions'
+    standard = root / 'etc/argosbx-t26-standard'
+    if standard.exists() and not six.exists():
+        raise ValueError('inconsistent region flags')
+    for flag in (six, standard):
+        if flag.exists() or flag.is_symlink():
+            capture(flag)
+    metadata['region_mode'] = 'standard' if standard.exists() else 'six' if six.exists() else 'legacy'
     database = json.loads(files['remote/var/lib/sub-store/sub-store.json'])
     for p in [*(root / 'etc/caddy-sub').glob('*'), *(root / 'etc/argosbx-fleet').glob('*.json'),
               *systemd.glob('argosbx-*.service'), *systemd.glob('argosbx-*.timer'),
@@ -249,11 +257,32 @@ def _backup_coverage(files):
             'preferred': PREFERRED in files, 'unified_manifest': metadata.get('unified_layout') == 'generation'}
 
 
+def _backup_region_mode(files):
+    """Read the authenticated source mode and reject inconsistent host markers."""
+    metadata = json.loads(files.get('remote/manifest.json', b'{}'))
+    mode = metadata.get('region_mode', 'legacy')
+    expected = {'legacy': (False, False), 'six': (True, False), 'standard': (True, True)}
+    if mode not in expected:
+        raise ValueError('invalid backup region mode')
+    # Archives made before region modes were introduced have no marker metadata.
+    if 'region_mode' not in metadata:
+        return mode
+    for prefix in ('remote/', 'remote/nodes/us/', 'remote/nodes/jp/'):
+        if prefix != 'remote/' and not any(name.startswith(prefix) for name in files):
+            continue
+        flags = tuple(prefix + 'etc/' + name in files for name in
+                      ('argosbx-six-regions', 'argosbx-t26-standard'))
+        if flags != expected[mode]:
+            raise ValueError('inconsistent backup region flags')
+    return mode
+
+
 def _backup_recovery(files, coverage):
     """Require the current fleet's complete, validated exports before rotating backups."""
     import recovery_drill as drill
     import seven_lkg
     metadata = json.loads(files.get('remote/manifest.json', b'{}'))
+    mode = _backup_region_mode(files)
     manifest = json.loads(files.get(UNIFIED_PREFIX + 'manifest.json', b'{}'))
     problems = []
     if metadata.get('schema') != 2:
@@ -262,14 +291,15 @@ def _backup_recovery(files, coverage):
         problems.append('unified')
     if coverage['seven'] != len(seven_lkg.VARIANTS):
         problems.append('seven')
-    if not coverage['preferred']:
+    if mode == 'legacy' and not coverage['preferred']:
         problems.append('preferred')
     if not problems:
         try:
             unified = {name: files[UNIFIED_PREFIX + name] for name in drill.UNIFIED_NAMES}
             regions = {key: files[SEVEN_PREFIX + spec[1]] for key, spec in seven_lkg.VARIANTS.items()}
             drill.validate_unified(unified)
-            drill.validate_seven(regions)
+            with drill.seven.use_region_mode(mode):
+                drill.validate_seven(regions)
             _, feeds = drill.validate_rules(
                 {'unified': {Path(k).stem: v for k, v in unified.items()}, 'seven': regions},
                 lambda name: files['remote/srv/argosbx/' + name])

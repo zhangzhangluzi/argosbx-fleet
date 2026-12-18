@@ -1,4 +1,8 @@
 import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import managed_backup as m
@@ -10,6 +14,45 @@ import yaml
 
 
 class ManagedTests(unittest.TestCase):
+    def test_configuration_fingerprint_detects_real_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inventory = Path(directory) / 'servers.json'
+            inventory.write_bytes(b'inventory-one')
+            nodes = {'remote/nodes/us/etc/argosbx-six-regions': b'',
+                     'remote/nodes/jp/root/agsbx/sb.json': b'config',
+                     'remote/nodes/jp/etc/argosbx-fleet/agent.lock': b'a'}
+            database = hashlib.sha256(b'database-one').hexdigest()
+            original = m.configuration_fingerprint(inventory, nodes, database)
+            self.assertEqual(original, m.configuration_fingerprint(b'inventory-one', dict(reversed(list(nodes.items()))), database))
+            self.assertEqual(original, m.configuration_fingerprint(inventory, {**nodes,
+                'remote/nodes/jp/etc/argosbx-fleet/agent.lock': b'b'}, database))
+            self.assertNotEqual(original, m.configuration_fingerprint(inventory, {**nodes,
+                'remote/nodes/jp/root/agsbx/sb.json': b'changed'}, database))
+            self.assertNotEqual(original, m.configuration_fingerprint(inventory, nodes,
+                hashlib.sha256(b'database-two').hexdigest()))
+            inventory.write_bytes(b'inventory-two')
+            self.assertNotEqual(original, m.configuration_fingerprint(inventory, nodes, database))
+
+    def test_same_day_backup_restarts_when_configuration_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inventory = root / 'servers.json'
+            inventory.write_text('{}')
+            folder = root / 'backups'
+            folder.mkdir(mode=0o700)
+            (folder / 'managed.json').write_text(json.dumps({'fingerprint': 'old'}))
+            with (patch.object(m, 'verified_today', return_value=True),
+                  patch.object(m, 'live_fingerprint', return_value='old'),
+                  patch.object(m.fleetctl, 'create_backup') as create):
+                self.assertEqual(m.run({}, inventory), 'already verified')
+                create.assert_not_called()
+            with (patch.object(m, 'verified_today', return_value=True),
+                  patch.object(m, 'live_fingerprint', return_value='new'),
+                  patch.object(m, 'material', return_value={}),
+                  patch.object(m.fleetctl, 'create_backup', side_effect=RuntimeError('new backup attempted'))):
+                with self.assertRaisesRegex(RuntimeError, 'new backup attempted'):
+                    m.run({}, inventory)
+
     def test_rotation(self):
         names = [f'managed-{dt.date(2026,12,18)-dt.timedelta(days=i):%Y%m%d}-010101-12345678.enc'
                  for i in range(50)]

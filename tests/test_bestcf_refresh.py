@@ -311,6 +311,32 @@ class RefreshTests(unittest.TestCase):
             for private in ('private-name', 'private-fixture', 'private-credential', 'private.invalid'):
                 self.assertNotIn(private, messages.getvalue() + good.decode())
 
+    def test_timeout_identifies_batch_and_stage_and_retains_verified_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state, history, cache = root / 'substore.json', root / 'last.json', root / 'cache'
+            token = 'fixture-secret-collection-token'
+            state.write_text(json.dumps({'tokens': [{'name': 'external-seven', 'type': 'col', 'token': token}]}))
+            bodies = matrix()
+            tokens = {b.seven_lkg.COLLECTION: token, b.seven_lkg.POLICY: 'fixture-policy-token'}
+            owner = (root.stat().st_uid, root.stat().st_gid)
+            messages = io.StringIO()
+            with (contextlib.redirect_stdout(messages), patch.object(b, 'fetch', return_value=bodies['clash']) as fetch,
+                  patch.object(b, 'capture_variants', return_value=(bodies, tokens),
+                               side_effect=capture_metadata_fixture)):
+                b.refresh(state, history, cache=cache, owner=owner)
+                previous = b.seven_lkg.published_clash(cache)
+                fetch.side_effect = TimeoutError('fixture-secret-timeout')
+                with self.assertRaises(TimeoutError):
+                    b.refresh(state, history, cache=cache, owner=owner)
+                self.assertEqual(b.seven_lkg.published_clash(cache), previous)
+            events = [json.loads(line) for line in messages.getvalue().splitlines() if line.startswith('{')]
+            failed, = [event for event in events if event['event'] == 'seven-region-stage-failed']
+            self.assertRegex(failed['batch'], r'^[a-f0-9]{32}$')
+            self.assertEqual(failed['stage'], 'substore_clash_fetch')
+            self.assertEqual(failed['error_type'], 'TimeoutError')
+            self.assertNotIn('fixture-secret', messages.getvalue())
+
     def test_incomplete_render_keeps_the_previous_snapshot_until_recovery(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

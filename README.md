@@ -368,7 +368,7 @@ Clash 的 HTTP 国内域名 MRS 需要 8 MiB 的 Zstandard 窗口。仅检查下
 v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版本头、盐和完整 OpenSSL 密文计算 HMAC-SHA256，认证通过后再解密。内部文件清单按版本校验，剥离外层不能作为 v2 通过。新旧读取器路径都要求单个完整 gzip 流，拒绝截断、尾随数据和校验错误。v2 仅有内部清单认证，旧版无清单备份只能检查结构。无需改写已有备份。
 
 ### v1.2.94 双机恢复和订阅检查
-在配置 US 协调机与 JP 接管机的管理端设置 ARGOSBX_SERVERS_FILE，使用同目录的私有 backup-passphrase。运行 `python managed_backup.py --force` 立即创建并演练，定时任务每小时执行不带参数的命令，每天成功一次便跳过，每周首次执行隔离恢复。管理端须开机且可以 SSH 到两机。只轮换 managed 命名的密文，保留最近 7 个成功日期及 4 个有备份的自然周。两机 /var/backups/fleet-managed 接收密文，管理端 backups/managed.json 记录结果。创建同目录 managed-backup.enabled 后，servers.py publish 在写入前强制备份，出错停止。请另行离线保管解密口令和管理私钥。
+在配置 US 协调机与 JP 接管机的管理端设置 ARGOSBX_SERVERS_FILE，使用同目录的私有 backup-passphrase。运行 `python managed_backup.py --force` 立即创建并演练，强制备份保留已有密文。定时任务每小时检查配置摘要，同一天配置未变才跳过，配置发生变化后重新备份，每周首次执行隔离恢复。备份记录旧日本自建、六地区或日本Ⅱ线路模式，并核对两机标记，旧格式备份继续按原模式验证。管理端须开机且可以 SSH 到两机。自动轮换只处理 managed 命名的密文，保留最近 7 个成功日期及 4 个有备份的自然周。两机 /var/backups/fleet-managed 接收密文，管理端 backups/managed.json 记录结果。创建同目录 managed-backup.enabled 后，servers.py publish 在写入前强制备份，出错停止。请另行离线保管解密口令和管理私钥。
 恢复先用 fleetctl 验证 v3 完整性，在隔离目录读取 remote/nodes/{us,jp}。按原权限恢复 SSH 公钥和配置、证书与协议文件、隧道凭据及 systemd 配置，再核对原版程序和监听，恢复订阅和快照。不要覆盖较新的撤销账本或直接启用旧授权。恢复演练覆盖订阅与 TLS，节点材料检查文件和 JSON，不能替代空机启动实测。
 日本运行 delivery_drill.py，从标准输入读含 collection、policy、ads 的私有 JSON，按实时账本验证 7 个统一和国家入口、6 个七地区入口及 6 个规则资源，再模拟拒绝。无 DNS 写入。Stash 和 Shadowrocket 保持原地址，通过接管快照提供规则，仍受快照时限和授权约束。
 星空组网使用 starvpn.cn 后缀、国内解析及 5 条已解析中转 IPv4 单地址规则。发布时复核 free.sh.starvpn.cn 的 A 记录，移除已失效的单地址。192.168.188.0/24 由 LAN /16 直连覆盖，Clash 额外排除 TUN 路由。

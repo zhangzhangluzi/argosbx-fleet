@@ -13,14 +13,29 @@ from routing_policy import LAN_DIRECT_RULE
 
 class RemoteControlTests(unittest.TestCase):
     def test_helpers_match_but_unrelated_apps_do_not(self):
-        for name in ('UURemote', 'UURemoteDaemon', 'UURemoteServer', 'uuyc-cli',
+        for name in ('kuku-remote-app', 'kuku-remote-app.exe', 'KuKu-Relay', 'kuku-remote-agent',
+                     'kuku-remote-lite.exe', 'kuku', 'UURemote', 'UURemoteDaemon', 'UURemoteServer', 'uuyc-cli',
                      'ToDesk.exe', 'ToDesk_Service', 'ToDesk_Session',
                      'SunloginClient', 'SunloginClient_Desktop', 'sunloginclient',
                      'oray-sunloginservice', 'stars', 'Stars', 'stars.exe', 'STARS.EXE'):
             self.assertRegex(name, policy.REMOTE_CONTROL_PROCESS)
-        for name in ('curl', 'Safari', 'FlClashCore', 'not-ToDesk', 'remoteagent',
+        for name in ('kuku-browser.exe', 'kuku-remote-app.exe.old', 'not-kuku', 'curl', 'Safari', 'FlClashCore', 'not-ToDesk', 'remoteagent',
                      'starship', 'StarsHelper', 'not-stars', 'starsXexe', 'stars.exe.bak'):
             self.assertNotRegex(name, policy.REMOTE_CONTROL_PROCESS)
+
+    def test_upgrade_existing_kuku_routes(self):
+        for client in ('clash', 'stash'):
+            cfg = {'rules': ['DST-PORT,53,REJECT', 'MATCH,DIRECT'],
+                   'dns': {'nameserver-policy': {}, 'fake-ip-filter': ['+.lan']}}
+            if client == 'clash':
+                cfg['rules'].insert(1,policy._PRE_KUKU_RULE)
+            for _ in range(2):
+                policy.apply_download_policy(cfg,client)
+            self.assertEqual(cfg['dns']['fake-ip-filter'], ['+.lan','+.kukuvm.com'])
+            self.assertEqual(cfg['rules'].count(policy.KUKU_RULE),1)
+            self.assertNotIn(policy._PRE_KUKU_RULE,cfg['rules'])
+            self.assertEqual(cfg['rules'].count(policy.REMOTE_CONTROL_RULE),int(client=='clash'))
+            self.assertFalse(any('17690' in r or '3478' in r for r in cfg['rules']))
 
     def test_clash_replaces_only_the_legacy_remote_rule_once(self):
         base = yaml.safe_load((ROOT / 'templates/base-clash.yaml').read_text())
@@ -70,3 +85,16 @@ class RemoteControlTests(unittest.TestCase):
         self.assertNotIn('route-exclude-address', result)
         self.assertNotIn('find-process-mode', result)
         self.assertEqual(policy.harden_shadowrocket(result, hosts={}), result)
+
+    def test_template_upgrade_repairs_missing_and_mixed_process_rules(self):
+        custom = 'PROCESS-NAME-REGEX,^example$,DIRECT'
+        for old in ([], [policy._LEGACY_REMOTE_RULE, policy._PRE_KUKU_RULE, policy.REMOTE_CONTROL_RULE]):
+            cfg = {'rules': [LAN_DIRECT_RULE, 'DST-PORT,53,REJECT', *old, custom, 'MATCH,日常线路'],
+                   'dns': {'nameserver-policy': {}}, 'find-process-mode': 'always'}
+            for _ in range(2):
+                policy.apply_download_policy(cfg, 'clash')
+            self.assertEqual(cfg['rules'][:4], [LAN_DIRECT_RULE, 'DST-PORT,53,REJECT',
+                                                policy.REMOTE_CONTROL_RULE, custom])
+            self.assertEqual(cfg['rules'].count(policy.REMOTE_CONTROL_RULE), 1)
+            self.assertEqual(cfg['find-process-mode'], 'always')
+            self.assertNotIn('tun', cfg)

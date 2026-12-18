@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 from fleet import host_map
-from routing_policy import (AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS, GOOGLE_AI_DOMAINS,
+from routing_policy import (LAN_DIRECT_RULE, AI_DOMAINS, AI_EXACT_DOMAINS, DIAGNOSTIC_DOMAINS, GOOGLE_AI_DOMAINS,
                             OVERSEAS_DOMAINS, TELEGRAM_DOMAINS, ai_rules, google_daily_rules, overseas_rules,
                             prioritize_lan_direct, protect_udp_fallback, telegram_rules)
 
@@ -56,7 +56,9 @@ REMOTE_CONTROL_DOMAINS = [
 STARS_CIDR = '192.168.188.0/24'
 _REMOTE_PREFIX = r'(uuremote|uuyc|todesk|sunlogin|oray-sunlogin).*'
 _LEGACY_REMOTE_RULE = 'PROCESS-NAME-REGEX,(?i)^' + _REMOTE_PREFIX + '$,DIRECT'
-REMOTE_CONTROL_PROCESS = r'(?i)^(' + _REMOTE_PREFIX + r'|stars([.]exe)?)$'
+_PRE_KUKU_RULE = 'PROCESS-NAME-REGEX,(?i)^(' + _REMOTE_PREFIX + r'|stars([.]exe)?)$,DIRECT'
+_KUKU_PROCESS = r'kuku(-remote(-app|-agent|-lite)?|-relay)?'
+REMOTE_CONTROL_PROCESS = r'(?i)^(' + _REMOTE_PREFIX + r'|(stars|' + _KUKU_PROCESS + r')([.]exe)?)$'
 REMOTE_CONTROL_RULE = 'PROCESS-NAME-REGEX,' + REMOTE_CONTROL_PROCESS + ',DIRECT'
 DNS_DOMAINS = ['doh.pub', 'dot.pub', 'dns.google',
                'cloudflare-dns.com', 'one.one.one.one', 'dns.quad9.net']
@@ -187,14 +189,20 @@ def update_profile_policy(config, client):
     return use_lark_docs(use_google_daily(config, client), client)
 
 
-def update_clash_remote_access(config):
+def _ensure_remote_process(config):
     """Upgrade the managed rule in place without re-rendering deployed profiles."""
-    rules = [r for r in config['rules'] if r not in (_LEGACY_REMOTE_RULE, REMOTE_CONTROL_RULE)]
-    # The DNS guard still wins. Only the stars daemon gets the new exception.
-    rules.insert(rules.index('DST-PORT,53,REJECT') + 1, REMOTE_CONTROL_RULE)
+    rules = [r for r in config['rules'] if r not in (_LEGACY_REMOTE_RULE, _PRE_KUKU_RULE, REMOTE_CONTROL_RULE)]
+    # The DNS guard still wins. Match only named remote-control processes.
+    guard = 'DST-PORT,53,REJECT'
+    pos = rules.index(guard) + 1 if guard in rules else int(rules[:1] == [LAN_DIRECT_RULE])
+    rules.insert(pos, REMOTE_CONTROL_RULE)
     config['rules'] = rules
     if config.get('find-process-mode') not in ('strict', 'always'):
         config['find-process-mode'] = 'strict'
+
+
+def update_clash_remote_access(config):
+    _ensure_remote_process(config)
     tun = config.setdefault('tun', {})
     tun['route-exclude-address'] = list(dict.fromkeys(tun.get('route-exclude-address', []) + [STARS_CIDR]))
     return config
@@ -352,6 +360,13 @@ def kuku_routes(rules):
 
 def apply_download_policy(config, client):
     config['rules'] = kuku_routes(config['rules'])
+    # Kuku discards synthetic STUN addresses. Keep shared STUN providers
+    # subject to normal routing outside the selected desktop processes.
+    filters = config['dns'].setdefault('fake-ip-filter', [])
+    if '+.kukuvm.com' not in filters:
+        filters.append('+.kukuvm.com')
+    if client == 'clash':
+        _ensure_remote_process(config)
     config['dns']['nameserver-policy']['+.kukuvm.com'] = [
         url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
     config['dns']['nameserver-policy'][STAR_HOST] = list(config['dns']['nameserver-policy']['+.kukuvm.com'])

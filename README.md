@@ -1,5 +1,7 @@
 # ArgoSBX Fleet
 初始化与维护 ArgoSBX + Cloudflare Tunnel + Sub-Store 安装。支持多机协议参数、订阅生成、发布恢复及增量域名迁移。代理内核继续由原生 systemd 服务运行，不依赖 Ti、3x-ui、Docker 。启用七地区静态订阅时，另有仅监听 Unix 套接字的本地授权服务。
+## KuKu 远控
+Clash 和 Stash 对 kukuvm.com 及其子域使用直连、国内 DNS 和真实 IP。支持进程识别的 Clash 还按客户端及中继进程名直连。Shadowrocket 策略配置使用域名直连。仅节点链接不携带分流规则。无需全局放行共享中继端口或第三方 STUN 域名。
 ## 结构
 ```mermaid
 flowchart LR

@@ -68,6 +68,29 @@ class AdRefreshTests(unittest.TestCase):
             ad_delivery.replace_exceptions(['DOMAIN,old.example,REJECT', ad_rules.AD_RULE],
                                            old, new, ad_rules.AD_RULE)
 
+    def test_kuku_template_migration_and_scheduled_refresh(self):
+        import dns_policy as dp
+        for client in ('clash', 'stash'):
+            for prefix in ('', 'external-seven-'):
+                profile = {'rules': ['DST-PORT,53,REJECT', ad_rules.AD_RULE, 'MATCH,日常线路'],
+                           'dns': {'nameserver-policy': {}},
+                           'rule-providers': {'广告域名': {'url': 'https://example.test/old.mrs'}}}
+                script = 'const config=' + json.dumps(profile) + ';input.$content=config;'
+                obj = {'process': [{'type': 'Script Operator', 'args': {'content': script}}]}
+                upgraded = ad_delivery.upgrade_download_template(obj, client)
+                self.assertEqual(ad_delivery.upgrade_download_template(upgraded, client), upgraded)
+                refreshed = ad_delivery.candidate(upgraded, {'backend_url': 'https://example.test/sub'},
+                                                  {}, {'new.example': 'DIRECT'}, {'mrs_sha256': 'a'*64},
+                                                  prefix, client)
+                script = refreshed['process'][0]['args']['content']
+                value, _ = json.JSONDecoder().raw_decode(script.removeprefix('const config='))
+                rules = value['rules']
+                self.assertLess(rules.index(dp.KUKU_RULE), rules.index(ad_rules.AD_RULE))
+                self.assertEqual(rules.count(dp.REMOTE_CONTROL_RULE), int(client == 'clash'))
+                self.assertIn('+.kukuvm.com', value['dns']['fake-ip-filter'])
+                self.assertEqual(value['dns']['nameserver-policy']['+.kukuvm.com'],
+                                 [u + ('#DIRECT' if client == 'clash' else '') for u in dp.DOMESTIC_RESOLVERS])
+
     def test_ad_refresh_preserves_lark_routes_and_dns_in_both_yaml_formats(self):
         settings = {'backend_url': 'https://subscriptions.example/fixture'}
         previous = {'old.example': 'DIRECT'}

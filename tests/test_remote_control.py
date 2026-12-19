@@ -31,7 +31,8 @@ class RemoteControlTests(unittest.TestCase):
                 cfg['rules'].insert(1,policy._PRE_KUKU_RULE)
             for _ in range(2):
                 policy.apply_download_policy(cfg,client)
-            self.assertEqual(cfg['dns']['fake-ip-filter'], ['+.lan','+.kukuvm.com'])
+            expected = ['+.lan', '+.kukuvm.com'] + ([policy.SCHOLAR_VALIDATION_HOST] if client == 'clash' else [])
+            self.assertEqual(cfg['dns']['fake-ip-filter'], expected)
             self.assertEqual(cfg['rules'].count(policy.KUKU_RULE),1)
             self.assertNotIn(policy._PRE_KUKU_RULE,cfg['rules'])
             self.assertEqual(cfg['rules'].count(policy.REMOTE_CONTROL_RULE),int(client=='clash'))

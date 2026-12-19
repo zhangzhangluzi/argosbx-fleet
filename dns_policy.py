@@ -24,6 +24,7 @@ LARK_LOGIN_HOSTS = ('accounts-jp.larksuite.com', 'login.larksuite.com', 'account
 LARK_DOC_RULES = tuple(f'DOMAIN-SUFFIX,{host},DIRECT' for host in LARK_DOC_SUFFIXES) + tuple(
     f'DOMAIN,{host},DIRECT' for host in LARK_LOGIN_HOSTS)
 DOUYIN_COMMENT_HOST = 'aweme.snssdk.com'
+SCHOLAR_VALIDATION_HOST = 'scholar.google.com'
 SHADOWROCKET_PLAY_HOST = 'redirector.gvt1.com'
 # Exact login, console, and report hosts. SDK and tracking hosts have separate rules.
 BUSINESS_CONSOLES = [
@@ -371,6 +372,12 @@ def apply_download_policy(config, client):
         url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
     config['dns']['nameserver-policy'][STAR_HOST] = list(config['dns']['nameserver-policy']['+.kukuvm.com'])
     if client == 'clash':
+        # Minos validates the public address of Scholar profiles; preserve
+        # normal fake-IP routing for every other name and the existing filter.
+        if config['dns'].get('fake-ip-filter-mode', 'blacklist') != 'blacklist':
+            raise ValueError('Scholar real-IP exception requires blacklist mode')
+        if SCHOLAR_VALIDATION_HOST not in filters:
+            filters.append(SCHOLAR_VALIDATION_HOST)
         from concord_check import LIMIT
         providers = config.get('rule-providers', {})
         for key in ('国内域名', '国内IP', '广告域名'):

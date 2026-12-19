@@ -53,7 +53,8 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(p['rules'].count(dp.KUKU_RULE),1)
             if client=='clash':
                 cp.check_dns(p,copy.deepcopy(p))
-                for key,val in [('enable',False),('append-system',True),('nameserver-policy',{}),('nameserver',[])]:
+                for key,val in [('enable',False),('append-system',True),('nameserver-policy',{}),('nameserver',[]),
+                                ('fake-ip-filter-mode','whitelist'), ('fake-ip-filter',[])]:
                     changed=copy.deepcopy(p)
                     changed['dns'][key]=val
                     with self.assertRaises(ValueError):

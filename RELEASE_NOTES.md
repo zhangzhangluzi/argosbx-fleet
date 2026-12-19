@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.99
+
+Clash 订阅对 `scholar.google.com` 返回真实地址，兼容需要验证公网 IP 的资料检索程序；其他域名、DNS 出口、线路和其他客户端格式不变。更新 Concord 验收，防止例外丢失或被反向过滤模式误用。
+
 # ArgoSBX Fleet v1.2.98
 
 更新已验证的 sing-box 1.14.10 和 cloudflared 2026.12.2 安装资产及双架构校验值。维护包安装仍不会自动替换运行中的内核或重启服务。

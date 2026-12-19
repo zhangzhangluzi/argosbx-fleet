@@ -2,6 +2,8 @@
 初始化与维护 ArgoSBX + Cloudflare Tunnel + Sub-Store 安装。支持多机协议参数、订阅生成、发布恢复及增量域名迁移。代理内核继续由原生 systemd 服务运行，不依赖 Ti、3x-ui、Docker 。启用七地区静态订阅时，另有仅监听 Unix 套接字的本地授权服务。
 ## KuKu 远控
 Clash 和 Stash 对 kukuvm.com 及其子域使用直连、国内 DNS 和真实 IP。支持进程识别的 Clash 还按客户端及中继进程名直连。Shadowrocket 策略配置使用域名直连。仅节点链接不携带分流规则。无需全局放行共享中继端口或第三方 STUN 域名。
+
+Clash 订阅让 `scholar.google.com` 返回真实 DNS 地址，供需要校验公网地址的程序使用；其他域名沿用原来的 Fake-IP 策略，Google 流量仍走日常线路。FlClash 不必开启 DNS 覆写。
 ## 结构
 ```mermaid
 flowchart LR

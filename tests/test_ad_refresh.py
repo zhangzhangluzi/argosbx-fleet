@@ -88,6 +88,8 @@ class AdRefreshTests(unittest.TestCase):
                 self.assertLess(rules.index(dp.KUKU_RULE), rules.index(ad_rules.AD_RULE))
                 self.assertEqual(rules.count(dp.REMOTE_CONTROL_RULE), int(client == 'clash'))
                 self.assertIn('+.kukuvm.com', value['dns']['fake-ip-filter'])
+                self.assertEqual(value['dns']['fake-ip-filter'].count(dp.SCHOLAR_VALIDATION_HOST),
+                                 int(client == 'clash'))
                 self.assertEqual(value['dns']['nameserver-policy']['+.kukuvm.com'],
                                  [u + ('#DIRECT' if client == 'clash' else '') for u in dp.DOMESTIC_RESOLVERS])
 

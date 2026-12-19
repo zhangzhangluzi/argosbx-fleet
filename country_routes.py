@@ -402,6 +402,7 @@ def seven_lkg_routes(root, upstream='127.0.0.1:3001', *, primary=False, socket_p
             ' handle_response @fleet_seven_primary_miss {',
             '  route {',
             '   vars fleet_seven_attempt dynamic',
+            '   header X-Fleet-Miss "{rp.header.X-Fleet-Miss}"',
             *('   ' + line for line in dynamic),
             '  }',
             ' }',
@@ -416,6 +417,7 @@ def seven_lkg_routes(root, upstream='127.0.0.1:3001', *, primary=False, socket_p
             ' }',
             '}',
             'handle {',
+            ' header X-Fleet-Miss slot_miss',
             *(' ' + line for line in dynamic),
             '}',
         ]
@@ -433,6 +435,7 @@ def seven_lkg_error_handler(root, socket_path=seven_fallback.SOCKET, *, primary=
         lines += [
             '@fleet_seven_primary_dial expression `{http.vars.fleet_seven_attempt} == "primary"`',
             'handle @fleet_seven_primary_dial {',
+            ' header X-Fleet-Miss gateway_dial',
             f' reverse_proxy {upstream}',
             '}',
         ]

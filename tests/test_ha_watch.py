@@ -103,6 +103,17 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(self.sample()['records']['A']['count'], 0)
         self.assertFalse(self.api.writes)
 
+    def test_rotation_rechecks_only_japan_once_and_still_fails_closed(self):
+        for second, expected in [(None,'ready'),('generation','changed'),('revoked','changed')]:
+            self.fetch.reset_mock()
+            with patch.object(w, '_change', side_effect=['generation',second]):
+                result = self.sample()
+            self.assertEqual(result['readiness'],expected)
+            self.assertEqual(result['diagnostics']['change'],'generation')
+            self.assertEqual(self.fetch.call_count,6)
+            self.assertEqual(sum(c.args[1]==self.us for c in self.fetch.call_args_list),2)
+            self.assertFalse(self.api.writes)
+
     def test_ledger_gate_and_stale_window(self):
         self.status[self.back, self.us] = 'network'
         self.write_ledger(armed=False)
@@ -125,6 +136,8 @@ class WatchTests(unittest.TestCase):
         self.fetch.side_effect = revoke
         data = self.sample()
         self.assertEqual(data['readiness'], 'changed')
+        self.assertEqual(data['diagnostics']['change'], 'unarmed')
+        self.assertNotIn('recheck',data['diagnostics'])
         self.assertEqual(data['records']['B']['count'], 0)
         self.write_ledger()
         (self.root / 'active/seven/raw.txt').write_bytes(b'invalid')

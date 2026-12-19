@@ -81,6 +81,10 @@ def slots(now):
     return range(now // SLOT_SECONDS, (now + MAX_AGE) // SLOT_SECONDS)
 
 
+def generation_id(directory):
+    return hashlib.sha256(directory.name.encode()).hexdigest()[:16]
+
+
 def _generation(link):
     target = os.readlink(link)
     if not re.fullmatch(r'\.\./gen-[A-Za-z0-9_-]+', target):

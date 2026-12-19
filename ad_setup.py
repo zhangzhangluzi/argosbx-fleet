@@ -27,24 +27,26 @@ INSTALL_ROOT = Path('/opt/argosbx-fleet')
 UNIT_DIR = Path('/etc/systemd/system')
 CONFIG = ad_delivery.CONFIG
 LOCK = Path('/run/argosbx-publisher.lock')
-DEFAULT_COMPILER = INSTALL_ROOT/'tools/mihomo-1.19.33'
+DEFAULT_COMPILER = INSTALL_ROOT/'tools/mihomo-1.19.35'
 CADDY_MAIN = Path('/etc/caddy-sub/Caddyfile')
 CADDY_INCLUDE = Path('/etc/caddy-sub/argosbx.caddy')
 UNITS = ('argosbx-ad-refresh.service', 'argosbx-ad-refresh.timer', 'argosbx-ad-alert@.service')
 BUILDS = {
-    'x86_64': ('mihomo-linux-amd64-compatible-v1.19.33.gz', 663189170, 22893972,
-               '386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6'),
-    'aarch64': ('mihomo-linux-arm64-v1.19.33.gz', 663189164, 20824326,
-                'ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187'),
+    'x86_64': ('mihomo-linux-amd64-compatible-v1.19.35.gz', 869492431, 22782316,
+               '798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f'),
+    'aarch64': ('mihomo-linux-arm64-v1.19.35.gz', 869492377, 20698645,
+                'c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94'),
 }
 
 
-def check_compiler(path):
-    if not path.is_file() or not os.access(path, os.X_OK):
+def check_compiler(path, *, pinned=False):
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
         raise ValueError('Mihomo 规则工具不可执行')
     result = subprocess.run([str(path), '-v'], capture_output=True, text=True, timeout=10)
     if result.returncode or not any(word in result.stdout.lower() for word in ('mihomo', 'meta')):
         raise ValueError('规则工具版本无法确认')
+    if (pinned or path == DEFAULT_COMPILER) and not re.search(r'\bv?1\.19\.35\b', result.stdout):
+        raise ValueError('managed compiler version mismatch')
 
 
 def install_compiler(path=DEFAULT_COMPILER):
@@ -59,7 +61,7 @@ def install_compiler(path=DEFAULT_COMPILER):
         raise ValueError('规则工具仅支持 amd64 / arm64')
     name, asset_id, size, expected = build
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    urls = [f'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/{name}',
+    urls = [f'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/{name}',
             f'https://api.github.com/repos/MetaCubeX/mihomo/releases/assets/{asset_id}']
     with tempfile.TemporaryDirectory(prefix='.mihomo-', dir=path.parent) as directory:
         archive = Path(directory)/'asset.gz'
@@ -99,7 +101,7 @@ def install_compiler(path=DEFAULT_COMPILER):
             target.flush()
             os.fsync(target.fileno())
         candidate.chmod(0o755)
-        check_compiler(candidate)
+        check_compiler(candidate, pinned=True)
         if path.exists():
             raise ValueError('规则工具在安装期间发生变化')
         os.replace(candidate, path)
@@ -271,6 +273,34 @@ def rollback_unpublished_route(api):
             country_routes.ad_finish(restore=True)
 
 
+def upgrade_compiler():
+    """Change only the publisher compiler after an exact live snapshot replay."""
+    with lock(LOCK):
+        ad_delivery.check_onboarding()
+        if CONFIG.is_symlink() or ad_delivery.JOURNAL.exists() or country_routes.AD_JOURNAL.exists():
+            raise ValueError('配置或发布状态不允许切换')
+        before = CONFIG.read_bytes()
+        settings = ad_delivery.read_config(CONFIG)
+        old = Path(settings['mihomo'])
+        if old not in (DEFAULT_COMPILER, DEFAULT_COMPILER.with_name('mihomo-1.19.33')):
+            raise ValueError('保留自定义编译工具')
+        active = get(ad_delivery.api_config(settings), 'file', ad_rules.STATE_FILE)
+        snapshot = ad_delivery.read_state(active['content'])['snapshot']
+        tool = install_compiler(DEFAULT_COMPILER)
+        replay = ad_rules.compile_snapshot(snapshot['revision'], snapshot['domains'], tool)
+        if replay != snapshot or CONFIG.read_bytes() != before:
+            raise ValueError('编译结果或发布设置发生变化')
+        if old != tool:
+            st = CONFIG.stat()
+            owner = (st.st_uid, st.st_gid)
+            updated = {**settings, 'mihomo':str(tool)}
+            atomic(CONFIG, json.dumps(updated, ensure_ascii=False)+'\n', 0o600, owner=owner)
+            if ad_delivery.read_config(CONFIG) != updated:
+                atomic(CONFIG,before,0o600,owner=owner)
+                raise ValueError('编译工具设置回读失败')
+        return dict(changed=old != tool, compiler=tool.name, domains=replay['domain_count'])
+
+
 def setup(spec=None):
     with lock(LOCK):
         ad_delivery.check_onboarding()
@@ -314,10 +344,12 @@ def setup(spec=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='一次接入现有 Sub-Store 广告更新')
-    parser.add_argument('--input', action='store_true', help='首次设置从标准输入读取私有 JSON')
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--upgrade-compiler', action='store_true', help='回放现有规则后仅升级托管编译器')
+    actions.add_argument('--input', action='store_true', help='首次设置从标准输入读取私有 JSON')
     args = parser.parse_args()
     try:
-        print(json.dumps(setup(json.load(sys.stdin) if args.input else None), ensure_ascii=False))
+        print(json.dumps(upgrade_compiler() if args.upgrade_compiler else setup(json.load(sys.stdin) if args.input else None), ensure_ascii=False))
     except Exception as error:
         print('广告接入停止，' + (str(error) if isinstance(error, ValueError) else type(error).__name__), file=sys.stderr)
         raise SystemExit(1)

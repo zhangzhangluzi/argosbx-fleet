@@ -60,16 +60,29 @@ def _ready(settings, diagnostics=None):
         return 'unavailable', None
 
 
-def _current(settings, ready):
-    if not ready:
-        return False
+def _change(settings, ready):
+    folder, meta = ready
     try:
-        folder, meta = ready
-        return (delivery._snapshot(settings['root']) == (folder, meta)
-                and min(meta['expires'].values()) - time.time() >= MIN_LIFE
-                and _ledger(settings['ledger'], meta['tokens']) == 'ready')
+        new_folder, new_meta = delivery._snapshot(settings['root'])
+    except Exception as error:
+        return 'expiry_or_clock' if str(error) == 'expired or invalid snapshot' else 'snapshot_unavailable'
+    if meta['tokens'] != new_meta['tokens']:
+        return 'authorization_changed'
+    if min(new_meta['expires'].values()) - time.time() < MIN_LIFE:
+        return 'expiring'
+    if new_folder == folder and new_meta != meta:
+        return 'manifest_changed'
+    try:
+        status = _ledger(settings['ledger'], new_meta['tokens'])
     except Exception:
-        return False
+        return 'ledger_unavailable'
+    if status != 'ready':
+        return status
+    return 'generation' if new_folder != folder else None
+
+
+def _current(settings, ready):
+    return bool(ready) and _change(settings, ready) is None
 
 
 def _cert_matches(directory, hostname, der):
@@ -181,8 +194,27 @@ def run(settings, *, enabled=False):
         tasks = {(kind, side): pool.submit(_pair, settings, origin, uri, side, ready)
                  for kind, (origin, uri) in endpoints.items() for side in ('us', 'jp')}
         probes = {kind: {side: tasks[kind, side].result() for side in ('us', 'jp')} for kind in endpoints}
-    if ready and not _current(settings, ready):
+    reason = _change(settings, ready) if ready else None
+    if reason:
+        diagnostics['change'] = reason
         readiness = 'changed'
+        # Re-validate a rotated standby once. Preserve both original US observations
+        # and make only one DNS decision. Never retry a revoked or altered grant.
+        if reason == 'generation':
+            detail = diagnostics['recheck'] = {}
+            status, fresh = _ready(settings, detail)
+            detail['status'] = status
+            if fresh and fresh[1]['tokens'] == ready[1]['tokens']:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    retry = {k: pool.submit(_pair, settings, origin, uri, 'jp', fresh)
+                             for k,(origin,uri) in endpoints.items()}
+                    for kind in endpoints:
+                        probes[kind]['jp'] = retry[kind].result()
+                detail['change'] = _change(settings, fresh)
+                if not detail['change']:
+                    readiness = 'ready'
+            elif fresh:
+                detail['change'] = 'authorization_changed'
     observations = {}
     for kind, record in mapping.items():
         us, jp = probes[kind]['us'], probes[kind]['jp']

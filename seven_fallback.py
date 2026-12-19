@@ -51,6 +51,11 @@ def authorized(database, scope, token):
 
 
 def response(cache, database, uri, scope, asset, *, primary=False, headers_out=None):
+    def miss(reason):
+        if headers_out is not None:
+            headers_out['X-Fleet-Miss'] = reason
+        return 503, b''
+
     if (scope, asset) not in ASSETS or uri.path != SCOPE[scope][0] or len(uri.query) > 512:
         return 404, b''
     parameters = parse_qs(uri.query, keep_blank_values=True)
@@ -65,8 +70,10 @@ def response(cache, database, uri, scope, asset, *, primary=False, headers_out=N
         if not re.fullmatch(r'\.\./gen-[A-Za-z0-9_-]+', str(target)):
             raise ValueError('invalid snapshot generation')
         generation = cache / target.name
-        if primary and ((cache / 'degraded').exists() or now - generation.stat().st_mtime >= PRIMARY_MAX_AGE):
-            return 503, b''
+        if primary and (cache / 'degraded').exists():
+            return miss('degraded')
+        if primary and now - generation.stat().st_mtime >= PRIMARY_MAX_AGE:
+            return miss('aged')
         asset_path = generation / scope / token / asset
         if asset_path.resolve() != asset_path:
             raise ValueError('invalid snapshot path')
@@ -87,11 +94,13 @@ def response(cache, database, uri, scope, asset, *, primary=False, headers_out=N
             if not authorized(database, scope, token):
                 return 404, b''
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            return 503, b''
-        if primary and headers_out is not None:
-            headers_out.update(headers[variant])
+            return miss('state_unavailable')
+        if headers_out is not None:
+            headers_out['X-Fleet-Generation'] = seven_lkg.generation_id(generation)
+            if primary:
+                headers_out.update(headers[variant])
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-        return 503, b''
+        return miss('snapshot_unavailable')
     return 200, body
 
 
@@ -120,6 +129,8 @@ class Download(BaseHTTPRequestHandler):
         self.send_header('CDN-Cache-Control', 'no-store')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if primary and code >= 400:
+            self.send_header('X-Fleet-Miss', headers.get('X-Fleet-Miss', 'ineligible'))
         if code in (200, 304):
             content = 'text/yaml' if asset.endswith('.yaml') else 'text/plain'
             headers.setdefault('Content-Type', content + '; charset=utf-8')

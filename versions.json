@@ -1,5 +1,5 @@
 {
-  "version": "v1.2.100",
+  "version": "v1.2.101",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"
@@ -10,7 +10,8 @@
     "cloudflared": "2026.12.2",
     "sub-store": "2.44.52",
     "caddy": "2.11.9",
-    "node": "24.24.0"
+    "node": "24.24.0",
+    "mihomo": "1.19.35"
   },
   "updates_proxy_binaries": false,
   "sub_store_asset": {

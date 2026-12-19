@@ -43,8 +43,10 @@ class ManagedTests(unittest.TestCase):
             (folder / 'managed.json').write_text(json.dumps({'fingerprint': 'old'}))
             with (patch.object(m, 'verified_today', return_value=True),
                   patch.object(m, 'live_fingerprint', return_value='old'),
+                  patch.object(m, 'verify_replicas', return_value=[]) as verify,
                   patch.object(m.fleetctl, 'create_backup') as create):
                 self.assertEqual(m.run({}, inventory), 'already verified')
+                verify.assert_called_once()
                 create.assert_not_called()
             with (patch.object(m, 'verified_today', return_value=True),
                   patch.object(m, 'live_fingerprint', return_value='new'),

@@ -48,7 +48,13 @@ data=sys.stdin.buffer.read()
 assert hashlib.sha256(data).hexdigest()==digest
 with tempfile.NamedTemporaryFile(dir=root,delete=False) as f:
     f.write(data);f.flush();os.fsync(f.fileno())
-os.replace(f.name,root/name)
+if globals().get('repair'):
+    try:
+        os.link(f.name,root/name)
+    finally:
+        os.unlink(f.name)
+else:
+    os.replace(f.name,root/name)
 assert hashlib.sha256((root/name).read_bytes()).hexdigest()==digest
 for p in root.glob('managed-*.enc'):
     if p.name in retire and p.is_file() and not p.is_symlink():p.unlink()
@@ -137,6 +143,54 @@ def live_fingerprint(config, inventory):
     raise ValueError('coordinator database fingerprint unavailable')
 
 
+CHECK_REPLICA = """
+import hashlib, os, stat
+from pathlib import Path
+root = Path('/var/backups/fleet-managed')
+if root.is_symlink() or (root.exists() and (not root.is_dir() or root.stat().st_mode & 0o077)):
+    raise ValueError('unsafe mirror root')
+path = root / name
+try:
+    detail = path.lstat()
+except FileNotFoundError:
+    print('missing')
+else:
+    if not stat.S_ISREG(detail.st_mode) or detail.st_mode & 0o077 or detail.st_size != size:
+        raise ValueError('invalid replica')
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError('replica digest mismatch')
+    print('verified')
+"""
+
+
+def verify_replicas(config, root, previous):
+    name, digest = previous['file'], previous['sha256']
+    path = root / name
+    if not PATTERN.fullmatch(name) or path.is_symlink():
+        raise ValueError('invalid local archive')
+    blob = path.read_bytes()
+    if hashlib.sha256(blob).hexdigest() != digest:
+        raise ValueError('local archive changed')
+    prefix = f'name={name!r}\ndigest={digest!r}\nsize={len(blob)}\n'
+    repaired = []
+    for host in ('jp','us'):
+        lease.ensure_owned()
+        args = lease.reachable_ssh_args(config, host)
+        def invoke(code, data=b''):
+            return subprocess.run(args+['python3 -B -c '+shlex.quote(prefix+code)], input=data,
+                                  capture_output=True, timeout=90, check=True).stdout.strip()
+        status = invoke(CHECK_REPLICA)
+        if status == b'missing':
+            lease.ensure_owned()
+            # Exclusive link prevents a race from clobbering an existing archive.
+            invoke('retire=[]\nrepair=True\n'+MIRROR, blob)
+            status = invoke(CHECK_REPLICA)
+            repaired.append(host)
+        if status != b'verified':
+            raise ValueError('replica verification failed')
+    return repaired
+
+
 def run(config, inventory, *, force=False):
     inventory=Path(inventory).resolve()
     key=inventory.parent/'backup-passphrase'
@@ -150,7 +204,8 @@ def run(config, inventory, *, force=False):
         now=dt.datetime.now()
         if (not force and verified_today(inventory) and previous.get('fingerprint')
                 and previous['fingerprint'] == live_fingerprint(config, inventory)):
-            return 'already verified'
+            repaired = verify_replicas(config, root, previous)
+            return {'repaired': repaired, 'mirrors': 2} if repaired else 'already verified'
         name=now.strftime('managed-%Y%m%d-%H%M%S-')+os.urandom(4).hex()+'.enc'
         target=root/name
         with tempfile.TemporaryDirectory(dir=root) as tmp:

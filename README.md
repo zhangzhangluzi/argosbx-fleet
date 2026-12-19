@@ -377,3 +377,10 @@ v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版
 
 ### 来源巡检权限
 美国机使用 `systemctl start argosbx-upstream-health@us.service` 触发巡检。需要强制采样时，运行 `runuser -u substore -- /usr/bin/python3 -B /opt/argosbx-fleet/current/upstream_health.py run us --force`。状态文件仅服务账号可读，使用 root 直接写生产状态会被拒绝。只读检查可用 `python3 -B /opt/argosbx-fleet/current/upstream_health.py status us`。
+
+### v1.2.101 维护升级
+
+- 将 systemd/argosbx-minute-health.service 和同名 timer 安装到 /etc/systemd/system/，确认 127.0.0.1:20241 是业务 cloudflared 的指标端口后执行 `systemctl daemon-reload` 和 `systemctl enable --now argosbx-minute-health.timer`。管理端 `python3 minute_health.py --report 2` 按 UTC 分钟合并最近两小时的美日采样。direct_public 和 direct_backend 是日本直接连接美国订阅源的结果，隧道连接重登记和 CPU 压力只提供同时段线索。原五分钟 CPU steal 连续告警不变，另记录最近六个有效样本中至少三次达到 10% 的预警。
+- 仅在已有广告发布机执行 `python3 ad_setup.py --upgrade-compiler`。工具先用现有名单再编译，字节一致才更换托管路径，自定义路径保持原样。回退时指回旧工具。代理内核不参与切换。
+- 七地区网关更新后单独重启 argosbx-seven-fallback，Caddy 保持动态回退。用 country_routes.stage_lkg(enable_seven=True, seven_primary=True) 校验后热加载，核对下载后调用 lkg_finish()，异常用 lkg_finish(restore=True)。X-Fleet-Generation 只标记快照，X-Fleet-Miss 说明静态路径未采用的原因。两者均不参与授权。校验完成的新批次才归档旧分组。
+- 接管检测仅对同授权的代次更替复核一次，复核仍要求全部摘要、时效、授权和本地 TLS 下载通过。备份同日快检增加两端实际摘要校验。缺失副本通过排他创建补齐，已有副本摘要异常则报错并保留现场。

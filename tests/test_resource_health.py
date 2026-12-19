@@ -54,8 +54,20 @@ class ResourceHealthTests(unittest.TestCase):
         self.assertEqual(self.run_sample(5, steal=40)['recovered'], [])
         normal = self.run_sample(6, steal=40)
         self.assertEqual(set(normal['recovered']), {'low_memory', 'memory_pressure', 'cpu_steal'})
-        self.assertEqual(normal['level'], 'info')
+        self.assertTrue(normal['steal_warning'])
+        self.assertEqual(normal['active'], [])
+        self.assertEqual(self.run_sample(7, steal=40)['level'], 'warning')
+        self.assertEqual(self.run_sample(8, steal=40)['level'], 'info')
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
+
+    def test_rolling_warning_with_intermittent_steal(self):
+        self.run_sample(0)
+        for i in range(1,7):
+            row = self.run_sample(i, steal=11*(i//2))
+            self.assertEqual(row['steal_warning_started'],i==6)
+            self.assertFalse(row['active'])
+        self.assertEqual(row['level'],'warning')
+        self.assertFalse(self.run_sample(8,steal=38)['steal_warning'])
 
     def test_absolute_memory_floor_full_pressure_and_immediate_oom(self):
         self.run_sample(0)

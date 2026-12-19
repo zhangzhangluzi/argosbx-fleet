@@ -54,6 +54,7 @@ EXCLUDE_ADS = (
     '.bds.snssdk.com', 'bds.snssdk.com',
 )
 DOUYIN_RESOURCE_SAMPLES = (
+    'aweme.snssdk.com',
     'sf3-ttcdn-tos.pstatp.com',
     'i.snssdk.com',
     'bds.snssdk.com',

@@ -29,7 +29,8 @@ MAX_BODY = 512 * 1024
 TIMINGS = ('dns', 'tcp', 'tls', 'first_byte', 'total')
 WRITE_OUT = ('\n%{http_code} %{ssl_verify_result} %{time_namelookup} %{time_connect} '
              '%{time_appconnect} %{time_starttransfer} %{time_total}\t%header{x-subscription-fallback}'
-             '\t%header{cf-ray}\t%header{cf-cache-status}\t%header{x-subscription-source}')
+             '\t%header{cf-ray}\t%header{cf-cache-status}\t%header{x-subscription-source}'
+             '\t%header{x-fleet-generation}\t%header{x-fleet-miss}')
 BACKEND_PATH = re.compile(r'/[A-Za-z0-9_-]+/(?:api/file/clash|download/collection/all)\Z')
 FALLBACK_SOURCES = frozenset({'lkg-cache', SEVEN_FALLBACK_SOURCE})
 CF_RAY_COLO = re.compile(r'[0-9a-f]{16,32}-([A-Z]{3})\Z', re.IGNORECASE | re.ASCII)
@@ -130,9 +131,16 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout+1)
         body, _, summary = probe.stdout.rpartition(b'\n')
         metrics, *headers = summary.decode('ascii', errors='replace').split('\t')
-        if len(headers) not in (0, 3, 4):
+        if len(headers) not in (0, 3, 4, 6):
             raise ValueError('invalid probe headers')
         source, ray, cache_status, primary = (headers + ['', '', '', ''])[:4]
+        if primary_source and len(headers) == 6:
+            generation, reason = headers[4:]
+            if re.fullmatch('[a-f0-9]{16}', generation):
+                result['generation'] = generation
+            if reason in {'aged','degraded','ineligible','state_unavailable','snapshot_unavailable',
+                          'slot_miss','gateway_dial'}:
+                result['bypass_reason'] = reason
         source = source.strip().casefold()
         primary = primary.strip().casefold()
         status, verify, *times = metrics.split()
@@ -173,6 +181,8 @@ def probe_profile(url, path, observer, batch, agent, validate, *, timeout=12,
                 result['fallback_source'] = source
             digest, count = validate(body)
             result.update(servable=True, nodes=count)
+            if primary_source:
+                result['body_sha256'] = hashlib.sha256(body).hexdigest()
             if source:
                 result['stage'] = 'static_fallback'
             elif primary:
@@ -586,7 +596,7 @@ def _probe(config, path, batch, deadline, *, variant=None, capture=None, overrid
         if attempt == 2 or row['passed'] or row['stage'] not in (
                 'dns', 'dns_or_connect', 'connect', 'tls', 'first_byte', 'body_transfer', 'http_status', 'probe_deadline'):
             return row
-        if row['stage'] == 'http_status' and row.get('http_status') not in (502, 503, 504, 522, 524):
+        if row['stage'] == 'http_status' and row.get('http_status') not in (502, 503, 504, 522, 523, 524):
             return row
         if deadline - time.monotonic() < 4:
             return row

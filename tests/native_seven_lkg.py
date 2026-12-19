@@ -98,6 +98,7 @@ def check_primary(port, collection, policy, root, database, token_db, origin, fa
     ):
         status, headers, body = request_response(port, path, agent)
         assert (status, headers.get('x-subscription-source'), body) == (200, PRIMARY_SOURCE, BODIES[variant]), variant
+        assert headers['x-fleet-generation'] == lkg.generation_id(lkg._latest(root))
         assert all(headers.get(name.lower()) == value for name, value in RESPONSE_HEADERS[variant].items())
 
     status, headers, body = request_response(port, collection, 'FlClash/0.9.1', headers={
@@ -127,6 +128,7 @@ def check_primary(port, collection, policy, root, database, token_db, origin, fa
     header_record = metadata.read_bytes()
     try:
         metadata.unlink()
+        assert request_response(port, collection)[1].get('x-fleet-miss') == 'snapshot_unavailable'
         assert primary_request(port, collection) == (200, None, b'dynamic-origin')
         MODE = 'failure'
         assert request(port, collection) == (200, lkg.FALLBACK_SOURCE, BODIES['raw'])
@@ -139,6 +141,7 @@ def check_primary(port, collection, policy, root, database, token_db, origin, fa
     original_time = generation.stat()
     try:
         os.utime(generation, (original_time.st_atime, time.time() - 46 * 60))
+        assert request_response(port, collection)[1].get('x-fleet-miss') == 'aged'
         assert primary_request(port, collection) == (200, None, b'dynamic-origin')
         MODE = 'failure'
         assert request(port, collection, headers={'X-Fleet-Snapshot-Role': 'primary'}) == (

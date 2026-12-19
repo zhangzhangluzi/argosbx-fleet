@@ -108,7 +108,13 @@ def evaluate(current, previous=None):
                 streak = 0
         streaks[name] = streak
     state = {'schema': 1, 'sample': current, 'streaks': streaks, 'active': sorted(active)}
-    report = {'event': 'resource-health', 'level': 'warning' if active else 'info',
+    window = previous.get('steal_window', [])[-5:] if consecutive else []
+    window = window + [observed['cpu_steal']] if steal is not None else []
+    warning = len(window) == 6 and sum(window) >= 3
+    state.update(steal_window=window, steal_warning=warning)
+    report = {'event': 'resource-health', 'steal_hits': sum(window),
+              'steal_samples': len(window), 'steal_warning': warning,
+              'steal_warning_started': warning and not previous.get('steal_warning', False), 'level': 'warning' if active or warning else 'info',
               'alerts': alerts, 'active': state['active'], 'recovered': recovered,
               'unknown': [name for name, value in observed.items() if value is None],
               'elapsed_seconds': round(elapsed, 2) if elapsed is not None else None,

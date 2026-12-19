@@ -1,0 +1,9 @@
+[Unit]
+Description=Correlate Fleet connector counters and CPU pressure
+
+[Timer]
+OnCalendar=*-*-* *:*:00 UTC
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

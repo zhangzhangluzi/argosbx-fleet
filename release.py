@@ -26,6 +26,7 @@ FILES += ['subscription_health.py','paired_subscription_health.py','systemd/argo
 FILES += ['upstream_health.py','upstream_health_setup.py','systemd/argosbx-upstream-health@.service']
 FILES += ['local_source.py', 'unified_lkg.py', 'recovery_drill.py']
 
+FILES += ['minute_health.py','systemd/argosbx-minute-health.service','systemd/argosbx-minute-health.timer']
 FILES += ['source_proof.py', 'resource_health.py', 'standby_probe.py', 'standby_bundle.py',
           'systemd/argosbx-resource-health.service', 'systemd/argosbx-resource-health.timer']
 

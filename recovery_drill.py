@@ -197,7 +197,7 @@ def _exercise(files, headers):
         owner = (os.getuid(), os.getgid())
         seven_lkg.publish(cache, files, tokens, owner, headers=headers)
 
-        def verify(primary, expected):
+        def verify(primary, expected, reason=None):
             for variant, (path, asset, target, _) in seven_lkg.VARIANTS.items():
                 query = {'token': tokens[path]}
                 if target:
@@ -206,8 +206,15 @@ def _exercise(files, headers):
                 metadata = {}
                 code, body = gateway.response(cache, db, uri, seven_lkg.scope(path), asset,
                                               primary=primary, headers_out=metadata)
+                required = {}
+                if expected == 200:
+                    required['X-Fleet-Generation'] = seven_lkg.generation_id(seven_lkg._latest(cache))
+                    if primary:
+                        required.update(headers[variant])
+                elif reason:
+                    required['X-Fleet-Miss'] = reason
                 if (code != expected or body != (files[variant] if expected == 200 else b'')
-                        or metadata != (headers[variant] if expected == 200 and primary else {})):
+                        or metadata != required):
                     raise ValueError('unexpected isolated gateway response')
             return len(files)
 
@@ -215,15 +222,15 @@ def _exercise(files, headers):
         save(db, {**state, 'tokens': []})
         result['revoked_denied'] = verify(True, 404) + verify(False, 404)
         db.unlink()
-        result['missing_db_denied'] = verify(True, 503) + verify(False, 503)
+        result['missing_db_denied'] = verify(True, 503, 'state_unavailable') + verify(False, 503, 'state_unavailable')
         db.write_bytes(b'{')
-        result['corrupt_db_denied'] = verify(True, 503) + verify(False, 503)
+        result['corrupt_db_denied'] = verify(True, 503, 'state_unavailable') + verify(False, 503, 'state_unavailable')
         save(db, state)
         expired = scratch / 'expired'
         seven_lkg.publish(expired, files, tokens, owner, int(time.time()) - seven_lkg.MAX_AGE - 1,
                           headers=headers)
         cache = expired
-        result['expired_denied'] = verify(True, 503) + verify(False, 503)
+        result['expired_denied'] = verify(True, 503, 'snapshot_unavailable') + verify(False, 503, 'snapshot_unavailable')
         return result
 
 

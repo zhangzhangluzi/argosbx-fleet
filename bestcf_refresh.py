@@ -463,6 +463,17 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
         version = json.loads(Path(__file__).with_name('versions.json').read_text())['version']
         reference = {'recorded_at': now, 'version': version, 'counts': samples}
     latest = old.get('latest_observed', {}).copy()
+    retired = old.get('retired', {})
+    if reference and published and consistent is True and set(counts) == set(region_names()):
+        active = set(region_names())
+        for kind, variants in [('counts', reference['counts']), ('observed', latest)]:
+            for variant, groups in variants.items():
+                for key in groups.keys() - active:
+                    retired.setdefault(kind, {}).setdefault(variant, {})[key] = groups.pop(key)
+                for key in active - groups.keys():
+                    archived = retired.get(kind, {}).get(variant, {})
+                    if key in archived:
+                        groups[key] = archived.pop(key)
     drops, recoveries = {}, {}
     if reference:
         for variant, groups in samples.items():
@@ -517,7 +528,7 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
         log('seven-region-format-consistency', batch=batch, level='info' if consistent else 'warning',
             formats=comparisons, policy_coverage='membership')
     save(location, {'schema': 1, 'reference': reference, 'checked_at': now, 'batch': batch,
-                    'latest_observed': latest, 'formats_consistent': consistent, **status})
+                    'latest_observed': latest, 'retired': retired, 'formats_consistent': consistent, **status})
     scope = {'scope': 'observation', 'published': published, 'published_batch': published_batch,
              'current_delivery': all(row['current_delivery'] for row in delivery.values()) if delivery else None}
     if drops:
@@ -557,8 +568,31 @@ def delivery_probe(url, path, batch, agent, variant, expected, published):
     return result
 
 
+def trace_generations(rows, cache, variant):
+    """Resolve opaque gateway IDs against the two retained raw file digests."""
+    candidates = {}
+    try:
+        current = seven_lkg._latest(cache)
+        others = sorted((p for p in cache.glob('gen-*') if p != current and not p.is_symlink()),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+        for role, folder in zip(('current', 'previous'), [current, *others[:1]]):
+            if folder is None:
+                continue
+            meta = json.loads((folder / seven_lkg.MANIFEST).read_bytes())
+            digest = meta['files'][seven_lkg.VARIANTS[variant][1]]
+            if len(digest) == 64 and all(ch in '0123456789abcdef' for ch in digest):
+                candidates[role] = dict(id=seven_lkg.generation_id(folder), sha256=digest)
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
+    for row in rows:
+        row['snapshots'] = candidates
+        row['body_matches'] = [k for k,v in candidates.items() if row.get('body_sha256') == v['sha256']]
+        if row.get('stage') == 'complete':
+            row.setdefault('bypass_reason', 'no_source_header')
+
+
 def observe_paths(config_path, token, batch, source, *, database, previous_checked_at=0,
-                  bodies=None, published=False):
+                  bodies=None, published=False, cache=seven_lkg.ROOT):
     config = read_config(config_path)
     if config['observer'] != 'us':
         return
@@ -586,6 +620,8 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         observations = list(pool.map(check_path, ('caddy-origin', 'public')))
+    if cache is not None:
+        trace_generations(observations, Path(cache), 'clash')
     delivery = {row['path']: status(row) for row in observations}
     log('seven-region-probe-batch', batch=batch, observations=[source, *observations],
         level='info' if all(row['current_delivery'] for row in observations) else 'warning')
@@ -609,6 +645,8 @@ def observe_paths(config_path, token, batch, source, *, database, previous_check
         result = {'path': 'public', 'observer': 'us', 'batch': batch, 'stage': 'setup',
                   'passed': False, 'servable': False, 'current_delivery': False,
                   'matches_rendered': None, 'error_type': type(error).__name__}
+    if cache is not None:
+        trace_generations([result], Path(cache), variant)
     delivery['public/' + variant] = status(result)
     log('seven-region-format-probe', batch=batch, variant=variant, observation=result,
         level='info' if result['current_delivery'] else 'warning')
@@ -737,7 +775,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                 try:
                     delivery = observe_paths(probe_config, token, batch, source, database=database,
                                              previous_checked_at=previous.get('checked_at', 0),
-                                             bodies=bodies, published=published)
+                                             bodies=bodies, published=published, cache=cache)
                 except Exception as error:
                     log('seven-region-probe-failed', batch=batch, level='warning',
                         error_type=type(error).__name__)

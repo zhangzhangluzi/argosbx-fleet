@@ -71,6 +71,57 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'抖音' if entry.startswith('aweme') else '红果'):
                 ad_rules.snapshot('a'*40,entry+'\n',ad_rules.MRS_MAGIC)
 
+    def test_rpc_label_series_are_summed_without_persisting_labels(self):
+        with patch.object(minute_health.http.client, 'HTTPConnection') as cls:
+            response = cls.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = (
+                b'cloudflared_tunnel_tunnel_register_success{rpcName="register"} 4\n'
+                b'cloudflared_tunnel_tunnel_register_success{rpcName="retry"} 3\n'
+                b'cloudflared_tunnel_ha_connections 4\n')
+            self.assertEqual(minute_health.metrics(), {'connections': 4, 'registrations': 7})
+
+    def test_counter_formats_and_unrelated_labels(self):
+        prefix = 'cloudflared_tunnel_tunnel_register_success'
+        with patch.object(minute_health.http.client, 'HTTPConnection') as cls:
+            response = cls.return_value.getresponse.return_value
+            response.status = 200
+            cases = [
+                ([' 4'], 4),
+                (['{rpcName="register"} 0'], 0),
+                (['{rpcName="a b",node="x"} 3', '{rpcName="c"} 4'], 7),
+                ([' 7', '{rpcName="register"} 4'], 7),
+                (['{rpcName="register"} 4', ' 7'], 7),
+                (['{rpcName="x"} NaN', ' -1', '  inf', 'broken 3'], None),
+            ]
+            for suffixes, expected in cases:
+                with self.subTest(suffixes=suffixes):
+                    lines = [prefix + suffix for suffix in suffixes]
+                    lines += ['cloudflared_tunnel_request_errors 2',
+                              'cloudflared_tunnel_request_errors{label="ignore"} 20']
+                    response.read.return_value = '\n'.join(lines).encode()
+                    actual = minute_health.metrics()
+                    self.assertEqual(actual.get('registrations'), expected)
+                    self.assertEqual(actual['errors'], 2)
+
+    def test_register_baseline_after_upgrade_or_connector_restart(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(minute_health, 'metrics') as fetch,
+              patch.object(minute_health.time, 'time') as clock,
+              patch.object(minute_health.resource_health, 'sample') as sample):
+            for i, (started, total, expected) in enumerate([
+                    (1, None, None), (1, 31, None), (1, 31, 0),
+                    (1, 35, 4), (2, 40, None), (2, 41, 1)], 1):
+                sample.return_value = dict(boot='a', uptime=60*i, total_ticks=100*i, steal_ticks=0,
+                    oom_kills=0, available_kib=100000, total_kib=200000, psi={'some':0,'full':0})
+                fetch.return_value = dict(started=started, connections=4, errors=0)
+                if total is not None:
+                    fetch.return_value['registrations'] = total
+                clock.return_value = i*60
+                report = minute_health.observe(Path(tmp)/'state.json')
+                self.assertEqual(report['registrations'], expected)
+                self.assertEqual(report['level'], 'warning' if expected else 'info')
+
     def test_minute_counter_reset_and_missing_sample(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(minute_health,'metrics') as fetch, \
                 patch.object(minute_health.time,'time') as clock, patch.object(minute_health.resource_health,'sample') as sample:

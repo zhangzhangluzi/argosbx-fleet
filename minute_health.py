@@ -27,12 +27,33 @@ def metrics():
         if response.status != 200 or len(data) > 1048576:
             return {}
         result = {}
+        tagged = None
         for row in data.decode().splitlines():
             key, _, value = row.partition(' ')
-            if key in COUNTERS:
-                n = float(value)
-                if math.isfinite(n) and n >= 0:
-                    result[COUNTERS[key]] = int(n)
+            name, brace, _ = key.partition('{')
+            if name not in COUNTERS:
+                continue
+            field = COUNTERS[name]
+            if brace:
+                if field != 'registrations' or '}' not in row:
+                    continue
+                # Label values may contain spaces. Never store the labels.
+                value = row.rpartition('}')[2]
+                if not value.startswith((' ', '\t')):
+                    continue
+            try:
+                number = float(value.strip())
+            except ValueError:
+                continue
+            if not math.isfinite(number) or number < 0:
+                continue
+            if brace:
+                tagged = (tagged or 0) + int(number)
+            else:
+                result[field] = int(number)
+        # If both representations appear, avoid adding the total twice.
+        if tagged is not None:
+            result.setdefault('registrations', tagged)
         return result
     except (OSError, http.client.HTTPException, ValueError):
         return {}

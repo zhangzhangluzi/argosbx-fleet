@@ -273,7 +273,7 @@ def ssh_args(server_id, data=None):
     external = data.get('external_hosts', {}).get(server_id)
     s = (external if external is not None else servers(data)[server_id])['ssh']
     args = ['ssh', '-S', 'none', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
-            '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(resolve_path(s['known_hosts'],data)),
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + shlex.quote(str(resolve_path(s['known_hosts'],data))),
             '-p', str(s['port'])]
     # A multiplexed master ignores a changed destination. Reuse it only when
     # its separately recorded connection identity still matches the inventory.

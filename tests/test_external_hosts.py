@@ -78,6 +78,7 @@ class ExternalHostsTest(unittest.TestCase):
     def inspection_config(self):
         config = fleet.Inventory(copy.deepcopy(self.config))
         config.workspace = fleet.WORKSPACE / 'private inventory'
+        config['servers'][0]['ssh']['known_hosts'] = 'primary.known'
         spare = copy.deepcopy(config['servers'][0])
         spare.update(id='alt', name='ALT', ipv4='192.0.2.20', ipv6=None,
                      domains={'ipv4': 'alt.example.net', 'ipv6': None, 'cf': None})
@@ -115,18 +116,20 @@ class ExternalHostsTest(unittest.TestCase):
         self.assertEqual(fleet.ssh_args('extra', cfg), primary)
         self.assertEqual(cfg, before)
         self.assertNotEqual(primary, backup)
-        for args, expected in zip(routes, ('root@192.0.2.10', 'root@192.0.2.20')):
+        for args, expected, pin in zip(routes, ('root@192.0.2.10', 'root@192.0.2.20'), ('primary.known', 'jump.known')):
             self.assertEqual(args[2], 'none')
             self.assertEqual(args[-1], 'operator@192.0.2.80')
             self.assertEqual(sum(arg.startswith('ProxyCommand=') for arg in args), 1)
             self.assertIn('ForwardAgent=no', args)
             self.assertIn('StrictHostKeyChecking=yes', args)
-            self.assertIn('UserKnownHostsFile=' + str(cfg.workspace / 'target.known'), args)
+            target_known = next(arg.partition('=')[2] for arg in args if arg.startswith('UserKnownHostsFile='))
+            self.assertEqual(shlex.split(target_known), [str(cfg.workspace / 'target.known')])
             hop = shlex.split(next(arg.partition('=')[2] for arg in args if arg.startswith('ProxyCommand=')))
             self.assertEqual(hop[2], 'none')
             self.assertIn('StrictHostKeyChecking=yes', hop)
             self.assertEqual(hop[-3:], ['-W', '%h:%p', expected])
-        self.assertIn('UserKnownHostsFile=' + str(cfg.workspace / 'jump.known'), hop)
+            jump_known = next(arg.partition('=')[2] for arg in hop if arg.startswith('UserKnownHostsFile='))
+            self.assertEqual(shlex.split(jump_known), [str(cfg.workspace / pin)])
         del cfg['external_hosts']['extra']['ssh']['inspection_jump_server']
         self.assertEqual(list(lease.ssh_candidates(cfg, 'extra', inspection=True)), [primary])
 

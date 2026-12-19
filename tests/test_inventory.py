@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import runpy
+import shlex
 import sys
 import tempfile
 import unittest
@@ -65,9 +66,18 @@ class InventoryTests(unittest.TestCase):
             with patch.object(fleet,'WORKSPACE',root/'another-directory'):
                 loaded=fleet.read(path)
                 args=fleet.ssh_args('jp',loaded)
-                self.assertIn('UserKnownHostsFile='+str(folder.resolve()/'known-hosts'),args)
+                self.assertIn('UserKnownHostsFile='+shlex.quote(str(folder.resolve()/'known-hosts')),args)
                 self.assertIn(str(folder.resolve()/'identity'),args)
                 self.assertEqual(json.loads(json.dumps(loaded)),config)
+
+    def test_known_hosts_with_whitespace_and_quotes_is_one_ssh_option_path(self):
+        config=fleet.Inventory(copy.deepcopy(self.config))
+        config.workspace=Path('/tmp/project folder/with \'quotes\' and "double"')
+        config['servers'][0]['ssh']['known_hosts']='.vpn-deploy/known hosts'
+        args=fleet.ssh_args('jp',config)
+        option=next(arg for arg in args if arg.startswith('UserKnownHostsFile='))
+        self.assertEqual(shlex.split(option.partition('=')[2]),[str(config.workspace/'.vpn-deploy/known hosts')])
+        self.assertIn('StrictHostKeyChecking=yes',args)
 
     def test_changed_destination_cannot_reuse_old_ssh_master(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(fleet,'WORKSPACE',Path(tmp)):

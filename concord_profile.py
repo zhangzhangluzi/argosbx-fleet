@@ -24,7 +24,9 @@ def check_dns(profile, effective=None):
     dns = profile['dns']
     local = [u+'#DIRECT' for u in DOMESTIC_RESOLVERS]
     policy = dns['nameserver-policy']
-    if (dns.get('enable') is not True or dns.get('enhanced-mode') != 'fake-ip'
+    if (dns.get('enable') is not True or dns.get('enhanced-mode') != 'redir-host'
+            or any(key in dns for key in ('fake-ip-range', 'fake-ip-range6'))
+            or profile.get('profile', {}).get('store-fake-ip') is not False
             or dns.get('fake-ip-filter-mode', 'blacklist') != 'blacklist'
             or SCHOLAR_VALIDATION_HOST not in dns.get('fake-ip-filter', [])
             or dns.get('append-system') or dns.get('direct-nameserver') != local

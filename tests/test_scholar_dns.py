@@ -16,7 +16,11 @@ class ScholarDnsTests(unittest.TestCase):
     def test_only_clash_adds_exact_host_and_remains_idempotent(self):
         clash, stash = self.profile('clash'), self.profile('stash')
         dns = clash['dns']
-        self.assertEqual(dns['enhanced-mode'], 'fake-ip')
+        self.assertEqual(dns['enhanced-mode'], 'redir-host')
+        self.assertNotIn('fake-ip-range', dns)
+        self.assertFalse(clash['profile']['store-fake-ip'])
+        self.assertNotIn('enhanced-mode', stash['dns'])
+        self.assertNotIn('sniffer', stash)
         self.assertEqual(dns.get('fake-ip-filter-mode', 'blacklist'), 'blacklist')
         self.assertEqual(dns['fake-ip-filter'].count(policy.SCHOLAR_VALIDATION_HOST), 1)
         self.assertNotIn('+.google.com', dns['fake-ip-filter'])

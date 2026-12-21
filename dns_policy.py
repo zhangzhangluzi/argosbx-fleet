@@ -359,6 +359,21 @@ def kuku_routes(rules):
     return rules[:pos]+[KUKU_RULE, STAR_RULE, *STAR_IP_RULES]+rules[pos:]
 
 
+def use_real_dns(config):
+    dns = config['dns']
+    dns['enhanced-mode'] = 'redir-host'
+    for key in ('fake-ip-range', 'fake-ip-range6', 'fake-ip-ttl'):
+        dns.pop(key, None)
+    config.setdefault('profile', {})['store-fake-ip'] = False
+    # Recover the requested host when different domains resolve to one CDN IP.
+    # Leave explicit IP connections and user-defined sniffers alone.
+    config.setdefault('sniffer', {
+        'enable': True, 'force-dns-mapping': True, 'parse-pure-ip': False,
+        'override-destination': True,
+        'sniff': {'HTTP': {'ports': [80]}, 'TLS': {'ports': [443]}, 'QUIC': {'ports': [443]}},
+    })
+
+
 def apply_download_policy(config, client):
     config['rules'] = kuku_routes(config['rules'])
     # Kuku discards synthetic STUN addresses. Keep shared STUN providers
@@ -372,8 +387,8 @@ def apply_download_policy(config, client):
         url + ('#DIRECT' if client == 'clash' else '') for url in DOMESTIC_RESOLVERS]
     config['dns']['nameserver-policy'][STAR_HOST] = list(config['dns']['nameserver-policy']['+.kukuvm.com'])
     if client == 'clash':
-        # Minos validates the public address of Scholar profiles; preserve
-        # normal fake-IP routing for every other name and the existing filter.
+        use_real_dns(config)
+        # Keep existing exceptions for clients that override DNS mode locally.
         if config['dns'].get('fake-ip-filter-mode', 'blacklist') != 'blacklist':
             raise ValueError('Scholar real-IP exception requires blacklist mode')
         if SCHOLAR_VALIDATION_HOST not in filters:

@@ -3,7 +3,7 @@
 ## KuKu 远控
 Clash 和 Stash 对 kukuvm.com 及其子域使用直连、国内 DNS 和真实 IP。支持进程识别的 Clash 还按客户端及中继进程名直连。Shadowrocket 策略配置使用域名直连。仅节点链接不携带分流规则。无需全局放行共享中继端口或第三方 STUN 域名。
 
-Clash 订阅让 `scholar.google.com` 返回真实 DNS 地址，供需要校验公网地址的程序使用；其他域名沿用原来的 Fake-IP 策略，Google 流量仍走日常线路。FlClash 不必开启 DNS 覆写。
+统一和七地区的 Clash/FlClash 订阅使用 `redir-host`，关闭 Fake-IP 映射和持久化。保留原有 DNS 分流和本地覆写兼容列表。共享 IP 的网站通过 HTTP、TLS、QUIC 域名识别辅助分流。FlClash 无需开启 DNS 覆写。
 ## 结构
 ```mermaid
 flowchart LR

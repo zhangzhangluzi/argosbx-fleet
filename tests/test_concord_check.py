@@ -64,6 +64,31 @@ class ProfileTests(unittest.TestCase):
             else:
                 self.assertNotIn(dp.DOWNLOAD,str(p))
 
+    def test_real_dns_migration_and_validation(self):
+        import concord_profile as cp
+        import dns_policy as dp
+        base = yaml.safe_load((Path(__file__).parents[1]/'templates/base-clash.yaml').read_text())
+        old = dp.harden_config(base, 'clash', hosts={})
+        old.pop('sniffer')
+        old['dns'].update({'enhanced-mode':'fake-ip', 'fake-ip-range':'198.18.0.1/16',
+                           'fake-ip-range6':'fc00::/18', 'fake-ip-ttl':1})
+        old['profile']['store-fake-ip'] = True
+        new = dp.apply_download_policy(copy.deepcopy(old), 'clash')
+        cp.check_dns(new)
+        self.assertEqual(new['rules'], old['rules'])
+        self.assertEqual(new['dns']['nameserver-policy'], old['dns']['nameserver-policy'])
+        self.assertTrue(new['sniffer']['force-dns-mapping'])
+        self.assertTrue(new['sniffer']['override-destination'])
+        self.assertFalse(new['sniffer']['parse-pure-ip'])
+        self.assertNotIn('fake-ip-ttl', new['dns'])
+        self.assertEqual(dp.apply_download_policy(copy.deepcopy(new),'clash'), new)
+        for section, key in [('dns', 'enhanced-mode'), ('dns','fake-ip-range'),
+                             ('dns','fake-ip-range6'), ('profile','store-fake-ip')]:
+            bad = copy.deepcopy(new)
+            bad[section][key] = old[section][key]
+            with self.assertRaises(ValueError):
+                cp.check_dns(bad)
+
     def test_upgrade_is_idempotent(self):
         import ad_delivery, dns_policy as dp, json
         value={'dns':{'nameserver-policy':{}},'rules':['MATCH,日常线路'],'rule-providers':{'国内域名':{}}}

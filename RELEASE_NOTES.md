@@ -1,3 +1,7 @@
+# ArgoSBX Fleet v1.2.103
+
+统一和七地区 Clash 订阅采用 redir-host，移除虚拟地址段并关闭 Fake-IP 缓存。为共用 IP 的网站启用域名识别。Concord 在发布前检查 DNS 模式。
+
 # ArgoSBX Fleet v1.2.102
 
 修复 cloudflared 注册成功指标带 rpcName 标签时分钟计数为空的问题。多条带标签的记录合并计数，兼容无标签总数。首次采样只记录基线，从下一次连续采样开始报告增量。无需重启代理或修改订阅。

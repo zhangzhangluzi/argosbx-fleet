@@ -50,7 +50,7 @@ def xhttp_client(n,port):
     stream={'network':'xhttp','security':'tls' if n.get('tls') else 'none','xhttpSettings':settings}
     if n.get('tls'):stream['tlsSettings']=tls
     return {'log':{'loglevel':'warning'},'inbounds':[{'listen':'127.0.0.1','port':port,'protocol':'socks','settings':{'udp':True}}],
-            'outbounds':[{'protocol':'vless','settings':{'vnext':[{'address':n['server'],'port':n['port'],'users':[{'id':n['uuid'],'encryption':n['encryption']}]}]},'streamSettings':stream}]}
+            'outbounds':[{'protocol':'vless','settings':{'address':n['server'],'port':n['port'],'id':n['uuid'],'encryption':n['encryption']},'streamSettings':stream}]}
 
 def certificate_client(n,port):
     """Pin the whole leaf on an isolated HY2 client, including same-key renewals."""

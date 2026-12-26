@@ -36,6 +36,10 @@ class ReuseTests(unittest.TestCase):
         self.assertEqual(actual['xhttp-opts']['reuse-settings'],XHTTP_REUSE)
         self.assertNotIn('reuse-settings',actual)
         self.assertEqual(s['templates']['xhttp']['xhttp-opts']['reuse-settings'],{'max-concurrency':'8-16'})
+    def test_xray_flat_vless_outbound(self):
+        _,_,node=self.fixture()
+        out=probe.xhttp_client(node,23456)['outbounds'][0]
+        self.assertEqual(out['settings'],{'address':node['server'],'port':node['port'],'id':node['uuid'],'encryption':node['encryption']})
     def test_probe_uses_exported_parameters_instead_of_hardcoded_defaults(self):
         _,_,node=self.fixture();node['xhttp-opts']['reuse-settings']={**XHTTP_REUSE,'max-concurrency':'4-8','h-max-reusable-secs':'60-90'}
         xmux=probe.xhttp_client(node,23456)['outbounds'][0]['streamSettings']['xhttpSettings']['extra']['xmux']

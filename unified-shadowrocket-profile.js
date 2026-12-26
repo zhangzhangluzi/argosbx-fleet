@@ -13,7 +13,9 @@ function operator(input) {
   for(const country of available) {
     const names=nodes.filter(p=>belongs(p.name,country)).map(p=>p.name);
     names.sort((a,b)=>Number(a.includes('-T-CF-'))-Number(b.includes('-T-CF-')));
-    lines.push('地区-'+country+' = url-test, '+names.join(', ')+', url=https://www.gstatic.com/generate_204, interval='+__INTERVAL__+', timeout=5, tolerance=100');
+    const ordered=__DIRECT_FIRST__.includes(country);
+    const policy=ordered?'fallback':'url-test';
+    lines.push('地区-'+country+' = '+policy+', '+names.join(', ')+', url=https://www.gstatic.com/generate_204, interval='+__INTERVAL__+', timeout=5'+(ordered?'':', tolerance=100'));
   }
   input.$content=__BASE__+'\n'+lines.join('\n')+'\n';
   input.$options??={};input.$options._res??={};

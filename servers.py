@@ -21,7 +21,7 @@ from fleet import WORKSPACE, STATE, read, active_config, DEFAULT
 
 WORK = Path(__file__).resolve().parent
 PLAN = STATE/'server-plan.json'
-VALIDATION_VERSION = 8
+VALIDATION_VERSION = 9
 
 
 from storage import save, lock
@@ -194,6 +194,20 @@ def prepare(config,owner=None):
     return plan
 
 
+def check_direct_first(groups, required, *, shadowrocket=False):
+    for name in required:
+        matched = [g for g in groups if g['name'] == name]
+        if len(matched) != 1 or matched[0].get('type') != 'fallback':
+            raise ValueError('缺少直连优先策略：'+name)
+        group = matched[0]
+        members = group['proxies']
+        if (not members or members != sorted(members, key=lambda n: '-T-CF-' in n)
+                or any(n in ('DIRECT','REJECT','PASS') for n in members)):
+            raise ValueError('直连优先成员或顺序无效：'+name)
+        if not shadowrocket and group.get('lazy') is not False:
+            raise ValueError('直连恢复需要定期检查：'+name)
+
+
 def stage(config, payload,owner=None, *, missing_countries=()):
     import secrets
     import yaml
@@ -201,6 +215,11 @@ def stage(config, payload,owner=None, *, missing_countries=()):
     if protected:
         check_collection_sources(config, payload['collections'][0], get(config, 'collection', 'all'))
         verify_protected_sources(config)
+    # Reference-only adoption must keep protected profiles byte-for-byte.
+    ordered = set() if protected else {
+        '地区-'+s['country_name'] for s in config.get('servers', [])
+        if s.get('status','active')=='active' and s['country'] in ('JP','US')
+    }
     protected_nodes = set()
     protected_names = {}
     for name in protected:
@@ -261,6 +280,7 @@ def stage(config, payload,owner=None, *, missing_countries=()):
             raw=stash_file(config,f['name'],'Stash/3.6.0') if source['name']=='stash' else request(config,'/api/file/'+f['name'],raw=True)
             value=yaml.safe_load(raw)
             check_profile(value)
+            check_direct_first(value['proxy-groups'], ordered)
             if has_ads:
                 ad_rules.check_profile(value, source['name'])
             save(STATE/('validated-'+source['name']+'.json'),value)
@@ -294,9 +314,14 @@ def stage(config, payload,owner=None, *, missing_countries=()):
             ad_rules.check_shadowrocket(sr, ad_domains, config['subscription']['backend_url'].rstrip('/')+'/api/file/shadowrocket-ads')
         body=sr.split('[Proxy Group]',1)[1].split('\n[',1)[0]
         sr_names=[]
+        sr_groups=[]
         for line in body.splitlines():
-            if '= url-test,' in line:
-                sr_names += [x.strip() for x in line.split('= url-test,',1)[1].split(',') if '=' not in x]
+            policy, _, members = line.partition('=')[2].partition(',')
+            if policy.strip() in ('url-test', 'fallback'):
+                choices=[x.strip() for x in members.split(',') if '=' not in x]
+                sr_names += choices
+                sr_groups.append(dict(name=line.partition('=')[0].strip(),type=policy.strip(),proxies=choices))
+        check_direct_first(sr_groups, ordered, shadowrocket=True)
         if external_names:
             if not native_names_all<=set(sr_names) or any(name.startswith('CF入口-') for name in sr_names):
                 raise ValueError('Shadowrocket 自建节点分组不一致')

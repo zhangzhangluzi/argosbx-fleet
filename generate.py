@@ -21,6 +21,8 @@ protected_countries=inventory['subscription'].get('protected_countries', {})
 for country in protected_countries.values():
     country_prefixes.setdefault(country['label'], []).extend(country['node_prefixes'])
 purpose_groups=['地区-'+countries[c] for c in inventory['purpose_order']]
+# Keep the same group type after legacy clients filter unsupported protocols.
+direct_first=[label for code,label in countries.items() if code in ('JP','US')]
 subscriptions=[]
 for country,server in specs.items():
     script=(root/'region-processor.js').read_text().replace('SPEC',json.dumps(region_spec(server),ensure_ascii=False))
@@ -53,11 +55,23 @@ for fmt in ('clash','stash'):
  const inCountry=(n,c)=>countryCodes[c].some(prefix=>n.startsWith(prefix+'-T-')||n.startsWith(prefix+'-U-'));
  const countries=Object.keys(countryCodes).filter(c=>names.some(n=>inCountry(n,c)));
  const regions=countries.map(c=>'地区-'+c);
+ const orderedCountries=DIRECT_FIRST;
+ const countryGroup=c=>{
+  const members=names.filter(n=>inCountry(n,c));
+  const proxies=members.filter(n=>!n.includes('-T-CF-')).concat(members.filter(n=>n.includes('-T-CF-')));
+  const group={name:'地区-'+c,type:'url-test',proxies,...HEALTHCHECK};
+  if (orderedCountries.includes(c)) {
+   group.type='fallback';
+   group.lazy=false;
+   delete group.tolerance;
+  }
+  return group;
+ };
  config['proxy-groups']=[
   {name:'日常线路',type:'select',proxies:regions},
   {name:'AI线路',type:'select',proxies:['日常线路',...PURPOSE_GROUPS.filter(n=>regions.includes(n))]},
   {name:'Telegram',type:'select',proxies:['日常线路',...PURPOSE_GROUPS].filter(n=>n==='日常线路'||regions.includes(n))},
-  ...countries.map(c=>({name:'地区-'+c,type:'url-test',proxies:names.filter(n=>inCountry(n,c)).sort((a,b)=>Number(a.includes("-T-CF-"))-Number(b.includes("-T-CF-"))),...HEALTHCHECK})),
+  ...countries.map(countryGroup),
   {name:'去广告',type:'select',proxies:['开启去广告','关闭去广告']},
   {name:'开启去广告',type:'select',proxies:['REJECT'],hidden:true},
   {name:'关闭去广告',type:'select',proxies:['PASS'],hidden:true}
@@ -65,7 +79,7 @@ for fmt in ('clash','stash'):
  for(const g of config['proxy-groups'])if(!g.proxies.length)throw new Error('Missing country '+g.name);
  input.$content=ProxyUtils.yaml.safeDump(config);
  return input;
-}'''.replace('COUNTRY_PREFIXES',json.dumps(country_prefixes,ensure_ascii=False)).replace('PURPOSE_GROUPS',json.dumps(purpose_groups,ensure_ascii=False)).replace('BASE',json.dumps(base,ensure_ascii=False)).replace('HEALTHCHECK',json.dumps(health,ensure_ascii=False)).replace('CONVERSION',"ProxyUtils.produce(ProxyUtils.parse(ProxyUtils.yaml.safeDump(source)), 'Stash', 'internal')" if fmt=='stash' else 'source.proxies')
+}'''.replace('COUNTRY_PREFIXES',json.dumps(country_prefixes,ensure_ascii=False)).replace('PURPOSE_GROUPS',json.dumps(purpose_groups,ensure_ascii=False)).replace('BASE',json.dumps(base,ensure_ascii=False)).replace('DIRECT_FIRST',json.dumps(direct_first,ensure_ascii=False)).replace('HEALTHCHECK',json.dumps(health,ensure_ascii=False)).replace('CONVERSION',"ProxyUtils.produce(ProxyUtils.parse(ProxyUtils.yaml.safeDump(source)), 'Stash', 'internal')" if fmt=='stash' else 'source.proxies')
     if fmt == 'clash':
         from dns_policy import DOWNLOAD_JS
         script = script.replace(' for(const g of config', DOWNLOAD_JS + '\n for(const g of config', 1)
@@ -75,7 +89,7 @@ for fmt in ('clash','stash'):
         # daily route; all ad-block controls travel in the main subscription.
         script=script.replace("proxies:['PASS']", "proxies:['日常线路']")
         script=script.replace(" for(const g of config['proxy-groups'])", " stashCompatibleConfig(config,input.$options?._req);\n for(const g of config['proxy-groups'])",1)
-        # Only country url-test groups own the timer. Stash otherwise recursively
+        # Only country health-check groups own the timer. Stash otherwise recursively
         # tests select groups every 600 seconds, ignoring the configured cadence.
         script=script.replace("for(const g of config['proxy-groups'])if(!g.proxies.length)", "for(const g of config['proxy-groups'])if(g.type==='select')g.interval=-1;\n for(const g of config['proxy-groups'])if(!g.proxies.length)")
         script=stash_compat+'\n'+script.replace('const proxies=', 'const converted=',1).replace(' const config=',' const proxies=stashCompatibleProxies(converted,input.$options?._req);\n input.$options ??= {};\n input.$options._res ??= {};\n input.$options._res.headers=stashResponseHeaders(input.$options._res.headers);\n const config=',1)
@@ -102,7 +116,11 @@ for code,label in countries.items():
             else:
                 names += [node_name(label_name,{'ipv4':'IPv4','ipv6':'IPv6'}[f]) for f in node_families(ident,p,server)]
     names.sort(key=lambda n: '-T-CF-' in n)
-    groups.append('地区-'+label+' = url-test, '+', '.join(names)+f", url=https://www.gstatic.com/generate_204, interval={inventory.get('health',{}).get('interval',1800)}, timeout=5, tolerance={inventory.get('health',{}).get('tolerance',100)}")
+    policy='fallback' if label in direct_first else 'url-test'
+    options=f", url=https://www.gstatic.com/generate_204, interval={inventory.get('health',{}).get('interval',1800)}, timeout=5"
+    if policy=='url-test':
+        options+=f", tolerance={inventory.get('health',{}).get('tolerance',100)}"
+    groups.append('地区-'+label+' = '+policy+', '+', '.join(names)+options)
 sr=sr[:start]+'\n'.join(groups)+'\n'+sr[end:]
 sr=sr.replace('PROTOCOL,UDP,UDP线路', 'PROTOCOL,UDP,日常线路')
 files.append({'name':'shadowrocket-config','displayName':'Shadowrocket 自动策略','source':'local','content':sr,'process':[]})
@@ -125,7 +143,7 @@ for item in payload['subscriptions']+payload['collections'][1:]:
 if inventory['subscription'].get('external_aggregate'):
     import unified_external
     payload=unified_external.apply(payload,inventory['subscription']['external_aggregate'],
-                                   interval=inventory.get('health',{}).get('interval',1800))
+                                   interval=inventory.get('health',{}).get('interval',1800), direct_first=direct_first)
 payload['collections'][0]['subscriptions'].extend(inventory['subscription'].get('protected_sources', {}))
 from fleet import STATE
 p=STATE/'substore-payload.json';save(p,payload)

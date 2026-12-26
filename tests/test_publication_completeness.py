@@ -39,14 +39,33 @@ class CompleteProfileTests(unittest.TestCase):
         renderer=test_stash_download.StashDownloadTests()
         cls.full=json.loads(renderer.render_file({'headers':{'User-Agent':'Stash/3.6.2'}})['$content'])
 
+    def test_direct_first_publication_checks(self):
+        groups=[dict(name='地区-'+label,type='fallback',lazy=False,
+                     proxies=[cc+'-T-v4-AnyTLS',cc+'-T-CF-VMess-WS-TLS'])
+                for cc,label in [('JP','日本'),('US','美国')]]
+        required={g['name'] for g in groups}
+        servers.check_direct_first(groups,required)
+        for index in (0,1):
+            for bad in (dict(type='url-test'),dict(lazy=True),dict(proxies=['DIRECT']),
+                        dict(proxies=groups[index]['proxies'][::-1])):
+                broken=copy.deepcopy(groups)
+                broken[index].update(bad)
+                with self.assertRaises(ValueError):
+                    servers.check_direct_first(broken,required)
+                if 'lazy' not in bad:
+                    with self.assertRaises(ValueError):
+                        servers.check_direct_first(broken,required,shadowrocket=True)
+        with self.assertRaises(ValueError):
+            servers.check_direct_first(groups[:1],required)
+
     def test_equal_native_profile_is_accepted(self):
         servers.check_equivalent_profile(copy.deepcopy(self.full),self.full,'test')
 
     def test_lost_health_or_default_selection_is_rejected(self):
         for mutate in (
-            lambda g:g.update(interval=600),lambda g:g.update(lazy=False),
+            lambda g:g.update(interval=600),lambda g:g.update(lazy=True),lambda g:g.update(type='url-test'),
             lambda g:g.update(proxies=list(reversed(g['proxies'])))):
-            value=copy.deepcopy(self.full);group=next(g for g in value['proxy-groups'] if g['type']=='url-test')
+            value=copy.deepcopy(self.full);group=next(g for g in value['proxy-groups'] if g['name']=='地区-日本')
             mutate(group)
             with self.assertRaisesRegex(ValueError,'proxy-groups'):servers.check_equivalent_profile(value,self.full,'test')
 
@@ -64,7 +83,7 @@ class CompleteProfileTests(unittest.TestCase):
     def test_legacy_filter_preserves_parameters_and_removes_empty_country(self):
         full=copy.deepcopy(self.full)
         xhttp=full['proxies'].pop();xhttp['name']='TW-T-CF-VLESS-XHTTP-TLS';full['proxies'].append(xhttp)
-        jp=next(g for g in full['proxy-groups'] if g['type']=='url-test');jp['proxies']=[full['proxies'][0]['name']]
+        jp=next(g for g in full['proxy-groups'] if g['name']=='地区-日本');jp['proxies']=[full['proxies'][0]['name']]
         full['proxy-groups'].append({**jp,'name':'地区-台湾','proxies':[xhttp['name']]})
         full['proxy-groups'][0]['proxies'].append('地区-台湾')
         legacy=servers.stash_expected_profile(full,False)

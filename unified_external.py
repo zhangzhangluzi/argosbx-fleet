@@ -97,7 +97,7 @@ def patch_response(item, chain_source):
     return result
 
 
-def patch_shadowrocket(item,countries,order,interval):
+def patch_shadowrocket(item,countries,order,interval,*,direct_first=()):
     result=copy.deepcopy(item)
     old=result.get('content','')
     if old.count('[Proxy Group]')!=1 or '[General]' not in old:
@@ -106,14 +106,15 @@ def patch_shadowrocket(item,countries,order,interval):
     head=re.sub(r'(?im)^\s*close-if-proxy-chain-missing\s*=.*\n','',head)
     head=head.replace('[General]','[General]\nclose-if-proxy-chain-missing = true',1)
     template=(Path(__file__).with_name('unified-shadowrocket-profile.js')).read_text()
-    for key,value in [('BASE',head),('COUNTRIES',countries),('PURPOSE',order),('INTERVAL',interval)]:
+    ordered=[c for c in direct_first if c in countries and c!=SELF_REGION]
+    for key,value in [('DIRECT_FIRST',ordered),('BASE',head),('COUNTRIES',countries),('PURPOSE',order),('INTERVAL',interval)]:
         template=template.replace('__'+key+'__',json.dumps(value,ensure_ascii=False,separators=(',',':')))
     result.update(type='mihomoConfig',sourceType='collection',sourceName='all',
                   process=[{'type':'Script Operator','args':{'mode':'script','content':template}}])
     return result
 
 
-def apply(payload,spec,interval=1800):
+def apply(payload,spec,interval=1800,*,direct_first=()):
     validate(spec)
     result=copy.deepcopy(payload)
     collection=next((x for x in result['collections'] if x['name']=='all'),None)
@@ -134,7 +135,7 @@ def apply(payload,spec,interval=1800):
             countries,order=current,current_order
     if countries is None:raise ValueError('原统一客户端配置缺失')
     for i,item in enumerate(result['files']):
-        if item['name']=='shadowrocket-config':result['files'][i]=patch_shadowrocket(item,countries,order,interval)
+        if item['name']=='shadowrocket-config':result['files'][i]=patch_shadowrocket(item,countries,order,interval,direct_first=direct_first)
     return result
 
 

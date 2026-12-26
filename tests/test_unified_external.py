@@ -73,7 +73,7 @@ class UnifiedExternalTests(unittest.TestCase):
     def test_shadowrocket_preserves_rules_and_closes_missing_chain(self):
         original={'name':'shadowrocket-config','source':'local',
                   'content':'[General]\nfoo = bar\n[Rule]\nFINAL,日常线路\n[Proxy Group]\nold = select, DIRECT\n'}
-        obj=u.patch_shadowrocket(original,{'日本':['JP'],'日本自建':['JP']},['地区-日本','地区-日本自建'],1800)
+        obj=u.patch_shadowrocket(original,{'日本':['JP'],'日本自建':['JP']},['地区-日本','地区-日本自建'],1800,direct_first=['日本'])
         code=obj['process'][0]['args']['content']
         nodes=[{'name':'JP-T-v4-native'},{'name':'JP-T-v4-CF-自建-Mia-8.8.8.8-443'}]
         js=('const ProxyUtils={yaml:{safeLoad:x=>JSON.parse(x)}};\n'+code+
@@ -81,6 +81,7 @@ class UnifiedExternalTests(unittest.TestCase):
         text=subprocess.check_output(['node','-e',js],text=True)
         self.assertIn('FINAL,日常线路',text)
         self.assertIn('close-if-proxy-chain-missing = true',text)
+        self.assertIn('地区-日本 = fallback, JP-T-v4-native',text)
         self.assertIn('地区-日本自建 = url-test, JP-T-v4-CF-自建-',text)
         self.assertIn('interval=1800',text)
 

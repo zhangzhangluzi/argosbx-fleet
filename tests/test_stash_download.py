@@ -79,10 +79,11 @@ SCRIPT
             for ua in ('Stash/3.4.0','Stash/3.6.2','FlClash/0.8.99'):
                 value=json.loads(self.render({'headers':{'User-Agent':ua}})['result']['body'])
                 for group in value['proxy-groups']:
-                    if group['type']=='url-test':
+                    if group['name']=='地区-日本':
+                        self.assertEqual(group['type'],'fallback')
                         self.assertEqual(group['interval'],interval)
-                        self.assertEqual(group['tolerance'],100)
-                        self.assertTrue(group['lazy'])
+                        self.assertNotIn('tolerance',group)
+                        self.assertFalse(group['lazy'])
                     elif group['type']=='fallback':
                         self.assertTrue(ua.startswith('FlClash'))
                         self.assertTrue(group['hidden'])
@@ -93,8 +94,21 @@ SCRIPT
                         self.assertEqual(group['interval'],-1)
                     else:self.assertNotIn('interval',group)
             sr=next(f['content'] for f in self.payload['files'] if f['name']=='shadowrocket-config')
-            for group in sr.splitlines():
-                if '= url-test,' in group:self.assertIn('interval='+str(interval)+',',group)
+            country=next(l for l in sr.splitlines() if l.startswith('地区-日本 = '))
+            self.assertIn('= fallback,',country)
+            self.assertIn('interval='+str(interval)+',',country)
+            self.assertNotIn('tolerance=',country)
+
+    def test_fallback_prioritizes_every_native_before_cf(self):
+        direct,xhttp=self.nodes
+        ws={'name':'JP-T-CF-VMess-WS-TLS','type':'vmess','network':'ws'}
+        other={**direct,'name':'JP-U-v6-Hysteria2'}
+        for ua in ('Stash/3.4.0','Stash/3.6.2','FlClash/0.8.99'):
+            config=json.loads(self.render({'headers':{'User-Agent':ua}},nodes=[ws,direct,xhttp,other])['result']['body'])
+            group=next(g for g in config['proxy-groups'] if g['name']=='地区-日本')
+            self.assertEqual(group['type'],'fallback')
+            order=[direct,other,ws]+([] if ua=='Stash/3.4.0' else [xhttp])
+            self.assertEqual(group['proxies'],[n['name'] for n in order])
 
     def test_versionless_explicit_stash_uses_full_unified_profile(self):
         for ua in ['Stash','Mozilla/5.0','']:

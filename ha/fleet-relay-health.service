@@ -1,0 +1,18 @@
+[Unit]
+Description=Isolated S5 exit and CF delivery checks
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/relay_health.py
+UMask=0077
+Nice=12
+CPUWeight=15
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=argosbx-relay-health
+StateDirectoryMode=0700
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+TimeoutStartSec=6min

@@ -433,6 +433,17 @@ def capture_variants(body, state, token, expected, *, headers_out=None):
     return bodies, tokens
 
 
+def differences(comparisons):
+    for variant in sorted(seven_lkg.VARIANTS.keys() - {'clash'}):
+        for region in region_names():
+            row = comparisons.get(variant, {}).get(region)
+            keys = ('missing','extra','endpoint_changes','endpoints_unchecked')
+            if not row or any(type(row.get(k)) is not int for k in keys):
+                yield variant, region, {'incomplete':True}
+            elif any(row[k] for k in keys):
+                yield variant, region, {k:row[k] for k in keys}
+
+
 def formats_consistency(comparisons):
     regions = set(region_names())
     if (comparisons.keys() != seven_lkg.VARIANTS.keys() - {'clash'}
@@ -524,11 +535,17 @@ def record_observation(history, batch, now, counts, previous, comparisons, cache
     log('seven-region-observation', batch=batch, mode='observe', counts=samples,
         reference_at=reference['recorded_at'] if reference else None, reference_initialized=initialized,
         formats_consistent=consistent, **status)
+    if consistent is not True:
+        # Keep the useful difference below journald's line limit. No names,
+        # credentials, URIs or raw endpoint values.
+        for variant, region, changes in differences(comparisons):
+            log('seven-region-difference', batch=batch, level='warning',
+                variant=variant, region=region, **changes)
     if comparisons:
         log('seven-region-format-consistency', batch=batch, level='info' if consistent else 'warning',
             formats=comparisons, policy_coverage='membership')
     save(location, {'schema': 1, 'reference': reference, 'checked_at': now, 'batch': batch,
-                    'latest_observed': latest, 'retired': retired, 'formats_consistent': consistent, **status})
+                    'latest_observed': latest, 'retired': retired, 'formats_consistent': consistent, 'differences': list(differences(comparisons)) if consistent is not True else [], **status})
     scope = {'scope': 'observation', 'published': published, 'published_batch': published_batch,
              'current_delivery': all(row['current_delivery'] for row in delivery.values()) if delivery else None}
     if drops:

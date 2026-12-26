@@ -47,7 +47,8 @@ FILES += ['ha/90-sub-store-guard.conf',
           'ha_guard.cjs',
           'ha_payload.py',
           'ha_routes.py',
-          'ha_watch.py']
+          'ha_watch.py', 'relay_health.py', 'xray_transition.py', 'maintenance107.py',
+          'ha/fleet-relay-health.timer','ha/fleet-relay-health.service']
 
 def package(destination):
     manifest=json.loads((ROOT/'versions.json').read_text());files=FILES+[str(p.relative_to(ROOT)) for p in sorted((ROOT/'templates').glob('*'))]

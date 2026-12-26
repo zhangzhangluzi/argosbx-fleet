@@ -1,0 +1,7 @@
+[Unit]
+Description=Rotate S5 protocols and check CF twice an hour
+[Timer]
+OnCalendar=*-*-* *:12,42:38
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

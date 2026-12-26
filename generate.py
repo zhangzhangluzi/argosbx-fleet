@@ -42,7 +42,7 @@ for fmt in ('clash','stash'):
     health={'url':'https://www.gstatic.com/generate_204','interval':inventory.get('health',{}).get('interval',1800),'tolerance':inventory.get('health',{}).get('tolerance',100),'lazy':True}
     if fmt == 'clash':
         base['unified-delay']=True
-        health.update({'timeout':8000,'max-failed-times':3,'expected-status':'204'})
+        health.update({'timeout':5000,'max-failed-times':2,'expected-status':'204'})
     script='''function operator(input) {
  const source=ProxyUtils.yaml.safeLoad(input.$content);
  const proxies=CONVERSION;
@@ -57,7 +57,7 @@ for fmt in ('clash','stash'):
   {name:'日常线路',type:'select',proxies:regions},
   {name:'AI线路',type:'select',proxies:['日常线路',...PURPOSE_GROUPS.filter(n=>regions.includes(n))]},
   {name:'Telegram',type:'select',proxies:['日常线路',...PURPOSE_GROUPS].filter(n=>n==='日常线路'||regions.includes(n))},
-  ...countries.map(c=>({name:'地区-'+c,type:'url-test',proxies:names.filter(n=>inCountry(n,c)),...HEALTHCHECK})),
+  ...countries.map(c=>({name:'地区-'+c,type:'url-test',proxies:names.filter(n=>inCountry(n,c)).sort((a,b)=>Number(a.includes("-T-CF-"))-Number(b.includes("-T-CF-"))),...HEALTHCHECK})),
   {name:'去广告',type:'select',proxies:['开启去广告','关闭去广告']},
   {name:'开启去广告',type:'select',proxies:['REJECT'],hidden:true},
   {name:'关闭去广告',type:'select',proxies:['PASS'],hidden:true}
@@ -101,6 +101,7 @@ for code,label in countries.items():
                 if p.get('sni') or server['domains']['cf']:names.append(server['name']+'-T-'+label_name)
             else:
                 names += [node_name(label_name,{'ipv4':'IPv4','ipv6':'IPv6'}[f]) for f in node_families(ident,p,server)]
+    names.sort(key=lambda n: '-T-CF-' in n)
     groups.append('地区-'+label+' = url-test, '+', '.join(names)+f", url=https://www.gstatic.com/generate_204, interval={inventory.get('health',{}).get('interval',1800)}, timeout=5, tolerance={inventory.get('health',{}).get('tolerance',100)}")
 sr=sr[:start]+'\n'.join(groups)+'\n'+sr[end:]
 sr=sr.replace('PROTOCOL,UDP,UDP线路', 'PROTOCOL,UDP,日常线路')

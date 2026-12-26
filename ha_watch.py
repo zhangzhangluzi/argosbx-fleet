@@ -174,6 +174,28 @@ def _pair(settings, origin, uri, side, ready):
     return first if second in FAILURES else 'unconfirmed'
 
 
+def s5_readiness(settings, backend, check_tls=False):
+    # Validate as the service identity. The watchdog never receives a URL token.
+    import subprocess
+    if not Path('/etc/argosbx-ha/s5.json').exists():
+        return {'status':'disabled'}
+    try:
+        data = json.loads(subprocess.check_output([
+            '/usr/sbin/runuser', '-u', 'argosbx-ha', '--', '/usr/bin/python3', '-E', '-B',
+            str(Path(__file__).resolve().with_name('ha_bridge.py')), 's5-status'],
+            timeout=8, stderr=subprocess.DEVNULL))
+        if data['host'] != backend.netloc or not MIN_LIFE <= data['remaining'] <= 86490:
+            return {'status':'ineligible'}
+        if check_tls:
+            status, _ = _fetch(backend.hostname, '127.0.0.1', '/minos/', settings['cert_root'])
+            if status != 'client_error':
+                return {'status':'tls_or_delivery'}
+        return {'status':'ready', 'remaining':data['remaining'],
+                'warning':data['remaining'] < 86400-900}
+    except Exception:
+        return {'status':'unavailable'}
+
+
 def run(settings, *, enabled=False):
     dns = settings['dns']
     ha_dns._validate(dns)
@@ -220,6 +242,16 @@ def run(settings, *, enabled=False):
         us, jp = probes[kind]['us'], probes[kind]['jp']
         observations[record] = {'us': True if us == 'ok' else False if us in FAILURES else None,
                                 'jp': readiness == 'ready' and jp == 'ok'}
+    # The shared backend can be rescued by a valid S5 replica only when
+    # the ordinary snapshots aged out AND the US host is unreachable.
+    # Never bypass a ledger error or redirect a healthy domain on a 404.
+    rescue = ((readiness == 'expiring' or diagnostics.get('stage') == 'expiry_or_clock')
+              and probes['backend']['us'] in ('network', 'timeout'))
+    s5 = s5_readiness(settings, backend, rescue)
+    diagnostics['s5'] = s5
+    if rescue and s5['status'] == 'ready':
+        observations[mapping['backend']]['jp'] = True
+        diagnostics['s5_only'] = True
     result = ha_dns.run(dns, observations, enabled=enabled)
     return {**result, 'probes': probes, 'readiness': readiness, 'diagnostics': diagnostics}
 

@@ -120,3 +120,35 @@ class AggregateHA(unittest.TestCase):
                 opened.assert_called_once_with(directory,search_only=True)
         finally:
             directory.chmod(0o700)
+
+    def test_missing_origin_recoverable_hold_and_signed_renewal(self):
+        from unittest.mock import patch
+        with patch.object(bridge,'send',side_effect=lambda c,a,b:bridge.receive(a,b,c)), patch.object(
+                s,'fetch',return_value=None),patch.object(s.time,'time',return_value=self.stamp+1):
+            with self.assertRaises(ValueError):
+                s.publish(self.cfg)
+            self.assertFalse(self.denied.exists())
+            self.assertEqual(self.get()[0],404)
+            with self.assertRaises(ValueError):
+                s.install(self.packet,self.root,self.cfg)
+        with patch.object(s.time,'time',return_value=self.stamp+2),patch.object(
+                bridge,'send',side_effect=lambda c,a,b:bridge.receive(a,b,c)),patch.object(
+                s,'fetch',side_effect=lambda h,p,k:self.files[k]):
+            s.publish(self.cfg)
+            self.assertEqual(self.get()[0],200)
+            self.assertEqual(s.status(self.root,self.cfg)['remaining'],s.TTL)
+
+    def test_approved_update_checks_all_files_and_url_anchor(self):
+        self.files['stash']=b'approved'
+        s.atomic(s.FILES/'stash.yaml',self.files['stash'])
+        hashes={k:s.sha(v) for k,v in self.files.items()}
+        with patch.object(s,'approved_hashes',return_value=hashes),patch.object(
+                bridge,'send',side_effect=lambda c,a,b:bridge.receive(a,b,c)),patch.object(
+                s,'fetch',side_effect=lambda h,p,k:self.files[k]),patch.object(
+                s.time,'time',return_value=self.stamp+2):
+            s.publish(self.cfg)
+            self.assertEqual(self.get('?format=stash')[2],b'approved')
+            with self.assertRaises(ValueError):
+                s.install(self.packet,self.root,self.cfg)
+            s.atomic(s.PIN,json.dumps(dict(self.policy,url='0'*64)))
+            self.assertEqual(self.get()[0],404)

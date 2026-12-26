@@ -177,6 +177,27 @@ def _check_extras(files, meta, requests):
         raise ValueError('Japan URI projection mismatch')
 
 
+def source_id(settings):
+    # No credentials or subscription payloads in the receipt.
+    raw = recovery._read(seven_fallback.DATABASE, seven_fallback.MAX_DATABASE)
+    unified, files = unified_lkg.load(unified_lkg.PUBLIC)
+    slot = seven_lkg.ROOT / 'epochs' / str(int(time.time()) // seven_lkg.SLOT_SECONDS)
+    folder = seven_lkg._generation(slot)
+    other = recovery._read(folder / seven_lkg.MANIFEST, MAX_META)
+    return _sha(_json([_tokens(raw), unified, _sha(other), _sha(_json(settings))]))
+
+
+def confirm(root, digest):
+    import ha_delivery
+    folder, meta = ha_delivery._snapshot(root)
+    if digest != _sha(_json(meta)):
+        return False
+    for name in meta['files']:
+        ha_delivery._checked(folder, meta, name)
+    _check_time(meta)
+    return min(meta['expires'].values()) > time.time()+1200 and (root/'active').resolve() == folder
+
+
 def _build(settings):
     db = seven_fallback.DATABASE
     raw = recovery._read(db, seven_fallback.MAX_DATABASE)

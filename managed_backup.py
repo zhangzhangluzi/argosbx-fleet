@@ -27,11 +27,11 @@ for glob in ('root/agsbx/*.json','root/agsbx/*.key','root/agsbx/*.crt','root/ags
              'root/.ssh/authorized_keys','etc/ssh/sshd_config','etc/ssh/sshd_config.d/*.conf',
              'etc/argosbx-six-regions','etc/argosbx-t26-standard',
              'etc/argosbx*/**/*','etc/caddy-sub/**/*','var/lib/argosbx-ha/authority.json',
-             'var/lib/argosbx-ha/s5-*.revoked',
+             'var/lib/argosbx-ha/s5-*.revoked','var/lib/argosbx-ha/s5-*.hold',
              'etc/sysctl.d/*argo*.conf'):
     paths.update(Path('/').glob(glob))
-for name in ['argo','xr','sb','argosbx-*','fleet-ha-*','caddy-sub','sub-store']:
-    for ext in ['.timer','.service','.service.d/*.conf']:
+for name in ['argo','xr','sb','argosbx-*','fleet-ha-*','fleet-relay-health','apt-daily','caddy-sub','sub-store']:
+    for ext in ['.timer','.timer.d/*.conf','.service','.service.d/*.conf']:
         paths.update(Path('/etc/systemd/system').glob(name+ext))
 with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tar:
     for p in sorted(paths):

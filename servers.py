@@ -146,6 +146,14 @@ def preserve_profile_objects(config, payload, live):
     return missing
 
 
+def preserve_loopback(before,candidate):
+    from local_source import is_local_url, local_url
+    if before and is_local_url(before.get('url')):
+        if local_url(candidate['url']) != before['url']:
+            raise ValueError('本机取源路径已变化，请先迁移本机导出')
+        candidate['url'] = before['url']
+
+
 def prepare(config,owner=None):
     if JOURNAL.exists() or STAGING.exists():raise ValueError('有未完成发布事务，请先执行 recover')
     subscription = config['subscription']
@@ -167,6 +175,8 @@ def prepare(config,owner=None):
     for key,kind in [('subscriptions','sub'),('collections','collection'),('files','file')]:
         for candidate in payload[key]:
             before=get(config,kind,candidate['name'])
+            if kind == 'sub' and not protected:
+                preserve_loopback(before,candidate)
             create_country = kind == 'collection' and candidate['name'] in missing_countries and before is None
             if protected and before != candidate and not create_country:
                 raise ValueError('读取计划时受保护策略对象已改变')

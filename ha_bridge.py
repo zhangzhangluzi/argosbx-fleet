@@ -132,11 +132,22 @@ def receive(action,body,cfg):
         return {'accepted':True,'denied':query['challenge'] in ledger(DB)['denied']}
     elif action=='bundle':
         import ha_s5
+        if body.startswith(ha_s5.SUSPEND):
+            return ha_s5.hold(body, DATA)
         if body.startswith(ha_s5.MAGIC):
             return ha_s5.install(body, DATA, cfg)
         import ha_payload
+        if body.startswith(b'CHECK-HA-1:'):
+            digest = body[11:].decode('ascii')
+            expect(SHA.fullmatch(digest))
+            try:
+                valid = ha_payload.confirm(DATA/'snapshots', digest)
+            except Exception:
+                valid = False
+            return {'accepted': True, 'confirmed': valid}
         meta=ha_payload.install(body, DATA/'snapshots',cfg)
-        return {'accepted':True,'files':len(meta['files']), 'created':meta['created']}
+        return {'accepted':True,'files':len(meta['files']), 'created':meta['created'],
+                'proof':ha_payload._sha(ha_payload._json(meta))}
     elif action=='cert':
         atomic(DATA/'tls.inbox',body)
     else:
@@ -223,9 +234,37 @@ def _send_bundle(cfg, packet, source):
     return send(cfg, 'bundle', packet)
 
 
+def reuse_bundle(cfg, source, identity, receipt):
+    try:
+        old = json.loads(receipt.read_bytes())
+        if not (old['identity'] == identity and 0 <= time.time()-old['time'] < 720
+                and SHA.fullmatch(old['proof'])):
+            return None
+        response = send(cfg, 'bundle', b'CHECK-HA-1:'+old['proof'].encode())
+        if response.get('confirmed') is True and protected() == source:
+            return {'accepted':True,'unchanged':True}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def publish(cfg):
     import ha_payload,ha_certs
     source=protected()
+    receipt = CONFIG/'last-ha-proof'
+    identity = ha_payload.source_id(cfg)
+    answer = reuse_bundle(cfg, source, identity, receipt)
+    if answer and ha_payload.source_id(cfg) != identity:
+        answer = None
+    if not answer:
+        answer = transfer(cfg, source, identity, receipt)
+    hosts=[urlsplit(cfg[k]).hostname for k in ('public_url','backend_url')]
+    sync_certs(cfg, hosts)
+    print(json.dumps({k:v for k,v in answer.items() if k!='proof'}))
+
+
+def transfer(cfg, source, identity, receipt):
+    import ha_payload
     try:
         packet=ha_payload.build(cfg)
     except ValueError as error:
@@ -234,20 +273,29 @@ def publish(cfg):
         raise
     expect(protected()==source)
     answer=_send_bundle(cfg,packet,source)
-    hosts=[urlsplit(cfg[k]).hostname for k in ('public_url','backend_url')]
+    if SHA.fullmatch(answer.get('proof','')) and ha_payload.source_id(cfg)==identity:
+        atomic(receipt, encode(dict(proof=answer['proof'], identity=identity, time=int(time.time()))))
+    return answer
+
+
+def sync_certs(cfg, hosts):
+    import ha_certs
     certs=ha_certs.read_pair(hosts)
     sent=CONFIG/'last-certificate'
     digest=hashlib.sha256(certs).hexdigest()
     if not sent.is_file() or sent.read_text()!=digest or time.time()-sent.stat().st_mtime>86400:
         send(cfg,'cert',certs)
         atomic(sent,digest)
-    print(json.dumps(answer))
+
 
 
 def main(action):
-    config=CONFIG/({'deny':'guard','test-deny':'guard','serve':'receive','publish':'push','publish-s5':'push','revoke-s5':'push'}[action]+'.json')
+    config=CONFIG/({'deny':'guard','test-deny':'guard','serve':'receive','s5-status':'receive','publish':'push','publish-s5':'push','revoke-s5':'push'}[action]+'.json')
     cfg=json.loads(config.read_bytes())
-    if action=='serve':
+    if action=='s5-status':
+        import ha_s5
+        print(json.dumps(ha_s5.status(DATA, cfg)))
+    elif action=='serve':
         serve(cfg)
     elif action in ('publish-s5', 'revoke-s5'):
         import ha_s5

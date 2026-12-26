@@ -1,0 +1,14 @@
+[Unit]
+Description=Replicate approved S5 aggregate to standby
+Wants=network-online.target
+After=network-online.target caddy-sub.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/argosbx-fleet/current/ha_bridge.py publish-s5
+TimeoutStartSec=90s
+PrivateTmp=yes
+ProtectSystem=strict

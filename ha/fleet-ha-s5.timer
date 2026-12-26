@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish S5 snapshot every three minutes
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=3min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

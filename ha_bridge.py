@@ -131,6 +131,9 @@ def receive(action,body,cfg):
         expect(query.keys()=={'challenge'} and SHA.fullmatch(query['challenge']))
         return {'accepted':True,'denied':query['challenge'] in ledger(DB)['denied']}
     elif action=='bundle':
+        import ha_s5
+        if body.startswith(ha_s5.MAGIC):
+            return ha_s5.install(body, DATA, cfg)
         import ha_payload
         meta=ha_payload.install(body, DATA/'snapshots',cfg)
         return {'accepted':True,'files':len(meta['files']), 'created':meta['created']}
@@ -242,10 +245,13 @@ def publish(cfg):
 
 
 def main(action):
-    config=CONFIG/({'deny':'guard','test-deny':'guard','serve':'receive','publish':'push'}[action]+'.json')
+    config=CONFIG/({'deny':'guard','test-deny':'guard','serve':'receive','publish':'push','publish-s5':'push','revoke-s5':'push'}[action]+'.json')
     cfg=json.loads(config.read_bytes())
     if action=='serve':
         serve(cfg)
+    elif action in ('publish-s5', 'revoke-s5'):
+        import ha_s5
+        ha_s5.publish(cfg, revoke=action == 'revoke-s5')
     elif action=='publish':
         publish(cfg)
     elif action=='deny':

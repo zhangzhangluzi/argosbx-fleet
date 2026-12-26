@@ -44,10 +44,12 @@ def _names(hosts):
 
 
 @contextlib.contextmanager
-def _directory(path):
+def _directory(path, *, search_only=False):
     path = Path(path).absolute()
     _require('..' not in path.parts)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # Private HA configuration directories permit traversal, not listing.
+    access = getattr(os, "O_PATH", os.O_RDONLY) if search_only else os.O_RDONLY
+    flags = access | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open('/', flags)
     try:
         for part in path.parts[1:]:
@@ -62,7 +64,7 @@ def _directory(path):
 def _read(path, *, private=False, owner=None, limit=MAX_BLOB):
     """Never open an untrusted device. Pin the inode with O_PATH on Linux."""
     path = Path(path)
-    with _directory(path.parent) as parent, contextlib.ExitStack() as stack:
+    with _directory(path.parent, search_only=True) as parent, contextlib.ExitStack() as stack:
         before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= limit
                  and (not private or not before.st_mode & 0o077)

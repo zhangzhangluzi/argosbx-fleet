@@ -228,6 +228,13 @@ def _error(code):
 def resolve(root, settings, host, uri, agent, authorize):
     """Resolve one origin-form request without querying or forwarding to Sub-Store."""
     try:
+        if uri.startswith('/minos/'):
+            import ha_s5
+            result = ha_s5.resolve(root.parent, settings, host, uri, agent)
+            if result is None:
+                return _error(404)
+            headers, body = result
+            return 200, {**SAFE_HEADERS, **headers}, body
         name, scope, digest = _route(settings, host, uri, agent)
         folder, meta = _snapshot(root)
         if uri.startswith('/rules/'):

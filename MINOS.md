@@ -80,3 +80,8 @@ rollback 仅切回美国机上一版订阅快照，客户端需要重新刷新�
 美日两个批次均在 UDP 拒绝之后、私有地址拒绝之前，按本单元的认证名精确匹配 pubmed.ncbi.nlm.nih.gov 与 pmc.ncbi.nlm.nih.gov。目标仍为域名时，使用 gateway-dns 执行 resolve / ipv4_only。SOCKS5 网关解析和目标站解析分别配置。此规则不覆盖整个 ncbi.nlm.nih.gov 后缀，不改客户端 DNS、TLS、选组或出站。共享服务由 minos_dual.py 的 server_config 生成。美国原批次的 8 个独立 WS 单元由 minos.py 的 inbound 生成，T1-61 的认证名为 us-01。
 维护时先比对在用凭据副本和磁盘配置，使用在用二进制检查候选。各目标目录里 config.pre-papers-20261226-0056.bak 为本次切换前的原件，含私有数据。若需要回退，先核实当前配置相对于原件只有本轮改变，避免覆盖后续配置；按单元原子恢复 0600 配置，逐个重启并复核服务的运行副本、监听、证书、出口和对照站点。同步回退生成规则后再执行后续重建。订阅快照回滚不会撤销服务器路由规则。
 验收应区分连接、TLS、HTTP 状态、正文及任务回执。两站即使 TLS 验证通过仍可能返回验证页。若某个编号预解析后超时，保留原账号，检查该出口到目标站的路径，不启用其他编号或 VPS 直出作为回退。
+
+## S5 原聚合的日本接管
+只服务 backend_url 对应主机的 T1-ALL。主备均需 /etc/argosbx-ha/s5.json，权限 0600，主机归 root，备机归 argosbx-ha。字段 url 为完整 HTTPS 原地址（含 8443，无查询串）的 SHA256，files 为 clash、stash、shadowrocket 三项正文的 SHA256，均为小写十六进制。先单独核准原链接和出口，再配置两端。不得把审批文件和原订阅提交到仓库。
+日本先升级接收服务。美国用 ha/fleet-ha-s5.service 和 .timer，每三分钟只从本机 TLS 回读聚合，核对磁盘及固定摘要，经现有签名通道发布。手动验收可用 systemctl start fleet-ha-s5.service 和 journalctl -u fleet-ha-s5.service。日本只读本地有效副本，最多 24 小时。探测、DNS 切换及回切沿用 fleet-ha-watch。切换与 DNS 缓存有延迟，原订阅中美国入口也会保留。
+内容调整需重新核对三个文件并更新双端摘要，再立即发布。撤销时先在美国执行 python3 -B /opt/argosbx-fleet/current/ha_bridge.py revoke-s5，确认回执后撤下美国原链接并停用定时器。日本同地址不可再次激活。美国删除元数据、换地址或返回 404/410 也会在下一轮发送撤销，失联期间不保证即时撤销。若副本校验失败，先查原因再隔离损坏副本，重新发布，保留 .revoked。恢复备份时先恢复撤销标记，重新核准后同步。回退只需停用专用定时器、移除双端 s5.json、恢复旧维护包并重启日本 fleet-ha-receive。

@@ -1,6 +1,6 @@
 'use strict';
 
-// Sub-Store 2.44.52, single writer only. OpenAPI.persistCache() first
+// Sub-Store 2.46.1, single writer only. OpenAPI.persistCache() first
 // overwrites sub-store.json with writeFileSync, then writes root.json.
 // This preload cannot intercept an offline restore or a different writer.
 const fs = require('node:fs');

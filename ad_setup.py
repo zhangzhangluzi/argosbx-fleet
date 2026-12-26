@@ -27,15 +27,15 @@ INSTALL_ROOT = Path('/opt/argosbx-fleet')
 UNIT_DIR = Path('/etc/systemd/system')
 CONFIG = ad_delivery.CONFIG
 LOCK = Path('/run/argosbx-publisher.lock')
-DEFAULT_COMPILER = INSTALL_ROOT/'tools/mihomo-1.19.35'
+DEFAULT_COMPILER = INSTALL_ROOT/'tools/mihomo-1.19.36'
 CADDY_MAIN = Path('/etc/caddy-sub/Caddyfile')
 CADDY_INCLUDE = Path('/etc/caddy-sub/argosbx.caddy')
 UNITS = ('argosbx-ad-refresh.service', 'argosbx-ad-refresh.timer', 'argosbx-ad-alert@.service')
 BUILDS = {
-    'x86_64': ('mihomo-linux-amd64-compatible-v1.19.35.gz', 869492431, 22782316,
-               '798912cbd19709af3851cfa774870c60750f6475d78dbf3379b56c68cd81ed6f'),
-    'aarch64': ('mihomo-linux-arm64-v1.19.35.gz', 869492377, 20698645,
-                'c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94'),
+    'x86_64': ('mihomo-linux-amd64-compatible-v1.19.36.gz', 934756397, 25160087,
+               'fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69'),
+    'aarch64': ('mihomo-linux-arm64-v1.19.36.gz', 934757548, 22864950,
+                '8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925'),
 }
 
 
@@ -45,7 +45,7 @@ def check_compiler(path, *, pinned=False):
     result = subprocess.run([str(path), '-v'], capture_output=True, text=True, timeout=10)
     if result.returncode or not any(word in result.stdout.lower() for word in ('mihomo', 'meta')):
         raise ValueError('规则工具版本无法确认')
-    if (pinned or path == DEFAULT_COMPILER) and not re.search(r'\bv?1\.19\.35\b', result.stdout):
+    if (pinned or path == DEFAULT_COMPILER) and not re.search(r'\bv?1\.19\.36\b', result.stdout):
         raise ValueError('managed compiler version mismatch')
 
 
@@ -61,7 +61,7 @@ def install_compiler(path=DEFAULT_COMPILER):
         raise ValueError('规则工具仅支持 amd64 / arm64')
     name, asset_id, size, expected = build
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    urls = [f'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/{name}',
+    urls = [f'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/{name}',
             f'https://api.github.com/repos/MetaCubeX/mihomo/releases/assets/{asset_id}']
     with tempfile.TemporaryDirectory(prefix='.mihomo-', dir=path.parent) as directory:
         archive = Path(directory)/'asset.gz'
@@ -282,7 +282,8 @@ def upgrade_compiler():
         before = CONFIG.read_bytes()
         settings = ad_delivery.read_config(CONFIG)
         old = Path(settings['mihomo'])
-        if old not in (DEFAULT_COMPILER, DEFAULT_COMPILER.with_name('mihomo-1.19.33')):
+        if old not in (DEFAULT_COMPILER, DEFAULT_COMPILER.with_name('mihomo-1.19.35'),
+                        DEFAULT_COMPILER.with_name('mihomo-1.19.33')):
             raise ValueError('保留自定义编译工具')
         active = get(ad_delivery.api_config(settings), 'file', ad_rules.STATE_FILE)
         snapshot = ad_delivery.read_state(active['content'])['snapshot']

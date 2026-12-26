@@ -1,21 +1,21 @@
 {
-  "version": "v1.2.103",
+  "version": "v1.2.104",
   "python_min": "3.10",
   "dependencies": [
     "PyYAML"
   ],
   "validated_stable": {
-    "xray": "26.11.9",
-    "sing-box": "1.14.10",
+    "xray": "26.12.22",
+    "sing-box": "1.14.11",
     "cloudflared": "2026.12.2",
-    "sub-store": "2.44.52",
+    "sub-store": "2.46.1",
     "caddy": "2.11.9",
     "node": "24.24.0",
-    "mihomo": "1.19.35"
+    "mihomo": "1.19.36"
   },
   "updates_proxy_binaries": false,
   "sub_store_asset": {
-    "url": "https://github.com/sub-store-org/Sub-Store/releases/download/2.44.52/sub-store.bundle.js",
-    "sha256": "4c9334d23ccd305ceac1850f180d4477587546d52aadd521227fb2f01a509be0"
+    "url": "https://github.com/sub-store-org/Sub-Store/releases/download/2.46.1/sub-store.bundle.js",
+    "sha256": "279fe6f1fb778c802dbb7a6b00b9629139c49224d51991034eca72b2d8a9b0fb"
   }
 }

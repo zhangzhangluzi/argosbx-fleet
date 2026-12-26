@@ -34,7 +34,7 @@ class AdSetupTests(unittest.TestCase):
     def test_upgrade_replays_before_switch_and_preserves_other_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp)/'settings'
-            target = Path(tmp)/'mihomo-1.19.35'
+            target = Path(tmp)/'mihomo-1.19.36'
             snapshot = dict(revision='a'*40,domains='fixture',domain_count=1)
             cfg = dict(backend_url='https://sub.example/private',mihomo=str(target.with_name('mihomo-1.19.33')))
             config.write_text(json.dumps(cfg))
@@ -51,6 +51,14 @@ class AdSetupTests(unittest.TestCase):
                 self.assertTrue(ad_setup.upgrade_compiler()['changed'])
                 self.assertFalse(ad_setup.upgrade_compiler()['changed'])
                 self.assertEqual(ad_delivery.read_config(config),{**cfg,'mihomo':str(target)})
+                previous = {**cfg, 'mihomo': str(target.with_name('mihomo-1.19.35'))}
+                config.write_text(json.dumps(previous))
+                with patch.object(ad_setup.ad_rules, 'compile_snapshot', return_value=snapshot):
+                    self.assertTrue(ad_setup.upgrade_compiler()['changed'])
+                self.assertEqual(ad_delivery.read_config(config), {**cfg, 'mihomo': str(target)})
+                config.write_text(json.dumps({**cfg,'mihomo':'/opt/custom/mihomo-1.19.35'}))
+                with self.assertRaisesRegex(ValueError, '自定义'):
+                    ad_setup.upgrade_compiler()
 
     def test_native_and_multiple_aggregate_configuration(self):
         base = {'backend_url': 'https://sub.example:8443/private', 'mihomo': '/usr/bin/mihomo'}

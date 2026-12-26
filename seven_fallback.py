@@ -30,7 +30,7 @@ def identity(info):
 def authorized(database, scope, token):
     path, kind, objects = SCOPE[scope]
     name = path.rsplit('/', 1)[-1]
-    # Sub-Store 2.44.52 writes the current database synchronously before
+    # Sub-Store 2.46.1 writes the current database synchronously before
     # acknowledging mutations. Each request opens it afresh, even on outage.
     with database.open('rb') as stream:
         before = identity(os.fstat(stream.fileno()))

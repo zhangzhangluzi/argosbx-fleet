@@ -20,7 +20,7 @@ subprocess.run(['systemd-analyze', 'verify', *[str(ROOT/'systemd'/name) for name
                check=True, capture_output=True)
 with tempfile.TemporaryDirectory(prefix='fleet-native-ad-') as directory:
     root = Path(directory)
-    compiler = root/'tools/mihomo-1.19.35'
+    compiler = root/'tools/mihomo-1.19.36'
     ad_setup.DEFAULT_COMPILER = compiler
     ad_setup.install_compiler(compiler)
     domains = ('.applovin.com\n.doubleclick.net\n.google-analytics.com\n'

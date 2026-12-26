@@ -10,9 +10,13 @@ class ComponentPins(unittest.TestCase):
         builds = json.loads((root / 'binaries.json').read_bytes())
         versions = json.loads((root / 'versions.json').read_bytes())
         expected = {
-            'sing-box': ('1.14.10', {
-                'amd64': '735c69efe07748af75f29ab5cb6c75b233980cc8591cb8439b037e2d1d1d00ef',
-                'arm64': '93eb704158172adbc85b44670a3dc547db43efd4613a99400e84fdc079de7578',
+            'xray': ('26.12.22', {
+                'amd64': '70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e',
+                'arm64': '8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6',
+            }),
+            'sing-box': ('1.14.11', {
+                'amd64': '4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec',
+                'arm64': 'ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182',
             }),
             'cloudflared': ('2026.12.2', {
                 'amd64': '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2',
@@ -25,8 +29,8 @@ class ComponentPins(unittest.TestCase):
                 with self.subTest(component=component, arch=arch):
                     item = builds[component][arch]
                     self.assertEqual(item['sha256'], checksum)
-                    self.assertIn('/' + ('v' if component == 'sing-box' else '') + version + '/', item['url'])
-                    self.assertIn('linux-' + arch, item['url'])
+                    self.assertIn('/' + ('v' if component in ('sing-box','xray') else '') + version + '/', item['url'])
+                    self.assertIn('linux-' + ('64' if arch == 'amd64' and component == 'xray' else arch), item['url'])
         self.assertFalse(versions['updates_proxy_binaries'])
 
 

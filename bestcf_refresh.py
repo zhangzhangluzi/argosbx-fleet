@@ -173,7 +173,7 @@ def check_japan(nodes, groups, *, stash=False):
         return len(entries), len(exits)
     for node in exits:
         ws = node.get('ws-opts') or {}
-        # Sub-Store 2.44.52 renders VLESS TLS names as sni for Stash.
+        # Sub-Store 2.46.1 renders VLESS TLS names as sni for Stash.
         # A second field must agree. Clash still needs servername.
         expected = node.get('servername', node.get('sni') if stash else None)
         if (node.get('type') != 'vless' or node.get('network') != 'ws' or node.get('tls') is not True or

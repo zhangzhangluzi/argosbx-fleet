@@ -167,6 +167,18 @@ def evaluate(previous, results, secret, now):
     return state, report
 
 
+def confirm_failures(nodes, results, kernel):
+    # Keep the first evidence. A changed exit is never hidden by a retry.
+    failed = {k:nodes[k] for k,(address,_) in results.items() if not address and '/' in k}
+    if not failed:
+        return results, {}
+    time.sleep(1)
+    retry = probe(failed, kernel)
+    if retry.keys() != failed.keys():
+        raise ValueError('incomplete retry')
+    return {**results, **retry}, {k:results[k][1] for k in failed}
+
+
 def run():
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(ROOT/'lock'):
@@ -183,7 +195,10 @@ def run():
         nodes = select(yaml.safe_load(files['clash.yaml']),yaml.safe_load(raw),now//1800)
         edges = {k[:2]:edge(n['server'], n['port']) for k,n in nodes.items() if 'XHTTP' in k}
         results = probe(nodes,KERNEL)
+        results, initial = confirm_failures(nodes, results, KERNEL)
         state, report = evaluate(previous,results,key.read_bytes(),now)
+        report['first_failure_ms'] = initial
+        report['retry_recovered'] = [k for k in initial if results[k][0]]
         report['edges'] = edges
         report['level'] = 'warning' if (report['failed'] or report['changed'] or not report['paired']
             or any(e['stage']!='ok' for e in edges.values())) else 'info'

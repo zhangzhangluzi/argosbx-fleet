@@ -15,7 +15,7 @@ import uuid
 import yaml
 
 import stash_refresh
-from servers import check_profile
+from servers import check_profile, check_direct_first
 from seven_consistency import host, vless_id, yaml_endpoint
 from seven_lkg import FALLBACK_SOURCE as SEVEN_FALLBACK_SOURCE, PRIMARY_SOURCE as SEVEN_PRIMARY_SOURCE
 from storage import lock, save
@@ -533,6 +533,23 @@ def validate_matrix(config, captured):
     if set.union(*expected.values()) != set(names):
         raise ValueError('unassigned unified node')
 
+    # The same check protects staging, current HA captures and restore drills.
+    ordered = {labels[cc] for cc in ('jp','us') if cc in labels
+               and any('-T-CF-' in n for n in expected[labels[cc]])}
+    policy = []
+    intervals = set()
+    for line in captured['shadowrocket-config.conf'].decode().splitlines():
+        name, sep, spec = line.partition('=')
+        if sep and name.strip() in ordered:
+            kind, *args = [s.strip() for s in spec.split(',')]
+            periods = [v for v in args if v.startswith('interval=')]
+            if len(periods)!=1 or periods[0] not in ('interval=900','interval=1800'):
+                raise ValueError('missing or invalid regional interval')
+            intervals.add(int(periods[0].split('=')[1]))
+            policy.append(dict(name=name.strip(), type=kind,
+                               proxies=[s for s in args if '=' not in s]))
+    check_direct_first(policy, ordered, shadowrocket=True)
+
     def check_groups(groups, wanted):
         expected_groups = {key: group & wanted for key, group in expected.items()}
         if set(groups) != set(expected_groups):
@@ -555,6 +572,10 @@ def validate_matrix(config, captured):
             raise ValueError('client projection mismatch')
         groups = {g['name']: g['proxies'] for g in profile['proxy-groups'] if g['name'].startswith('地区-')}
         check_groups(groups, wanted)
+        check_direct_first(profile['proxy-groups'], ordered)
+        for g in profile['proxy-groups']:
+            if g['name'] in ordered and (len(intervals)!=1 or g.get('interval') not in intervals):
+                raise ValueError('regional interval mismatch')
         if any(yaml_identity(node) != endpoints[n] for n, node in nodes.items()):
             raise ValueError('client endpoint mismatch')
         if fmt == 'clash':
@@ -568,6 +589,13 @@ def validate_matrix(config, captured):
             wanted = set(compatible)
         elif fmt == 'stash-legacy' and any(yaml_endpoint(node) != compatible[n] for n, node in nodes.items()):
             raise ValueError('legacy Stash endpoint mismatch')
+
+
+def delivery_status(results, variants):
+    rows = [r for r in results + variants if r.get('path') in ('public', 'original-download')]
+    if not rows or any(not (r.get('passed') or (r.get('servable') and r.get('stage') == 'static_fallback')) for r in rows):
+        return 'unconfirmed' if not rows or any(r.get('stage') == 'batch_deadline' for r in rows) else 'failed'
+    return 'fallback' if any(r.get('stage') == 'static_fallback' for r in rows) else 'live'
 
 
 def emit(row):
@@ -671,7 +699,14 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
                     unified_lkg.stage(Path(lkg_dir), captured, batch, int(now))
                 except (OSError, ValueError, RuntimeError):
                     passed, reason = False, 'stage_failed'
+            delivery = delivery_status(results, variants)
+            if reason in ('profile_mismatch', 'country_or_client_projection'):
+                delivery = 'invalid'
+            fallback_only = (delivery == 'fallback' and reason is None and consistent is not False
+                             and all(r.get('passed') or (r.get('stage') == 'static_fallback' and r.get('servable'))
+                                     for r in results + variants))
             summary = {'batch': batch, 'passed': passed, 'profile_consistent': consistent,
+                       'delivery': delivery, 'fresh': passed, 'fallback_only': fallback_only,
                        'variants_passed': variants_ok if variants else None,
                        'staged': bool(passed and lkg_dir), 'recovered': sum(
                            row.get('recovered', False) for row in results + variants)}
@@ -685,7 +720,8 @@ def main(config_path, state, force=False, *, lkg_dir=None, countries=(), probe_m
                 payload['variants'] = variants
             save(state, payload)
         emit({'event': 'subscription-health-batch', **summary})
-        return 0 if summary['passed'] else 1
+        # A validated fallback can serve clients but must never refresh its own TTL.
+        return 0 if summary['passed'] or summary['fallback_only'] else 1
     except Exception as error:
         emit({'passed': False, 'stage': 'setup', 'error_type': type(error).__name__})
         return 1

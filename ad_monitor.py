@@ -34,6 +34,10 @@ def read_status(path=STATUS):
 
 def error_detail(error):
     result = {'type': type(error).__name__}
+    resource = getattr(error, 'fleet_resource', '')
+    if resource in {'ad-list','ad-mrs','ad-revision','resource'} or resource in {
+            prefix + kind for prefix in ('asset-', 'source-') for kind in geo_rules.UPSTREAM}:
+        result['resource'] = resource
     if isinstance(error, urllib.error.HTTPError):
         result['http_status'] = error.code
         result.update(ad_rules.github_rate_limit(error))
@@ -71,11 +75,36 @@ def invocation_id():
     return value if re.fullmatch(r'[0-9a-f]{32}', value) else None
 
 
+RETRY_DELAYS = (900, 3600, 10800)
+
+
+def retry_due(state, now):
+    if state.get('result') != 'failed':
+        return False
+    error = state.get('error', {})
+    if not (error.get('http_status') in (408,429,500,502,503,504) or
+            error.get('type') in ('URLError','TimeoutError','ConnectionError') or
+            error.get('reason') in ('github-rate-limited','service-timeout','mrs-unavailable')):
+        return False
+    count = state.get('daily_attempt', state.get('consecutive_failures', 1))
+    if type(count) is not int or not 1 <= count <= len(RETRY_DELAYS):
+        return False
+    started = datetime.fromisoformat(state['last_attempt']).timestamp()
+    return now >= max(started + RETRY_DELAYS[count-1], error.get('retry_not_before', 0)) and now-started < 86400
+
+
 def record_failure(status_path, previous, started, phase, error, invocation):
     count = previous.get('consecutive_failures', 0)
     count = count if type(count) is int and count >= 0 else 0
     state = {'last_success': previous.get('last_success'), 'last_attempt': started, 'result': 'failed',
              'consecutive_failures': count + 1, 'phase': phase, 'error': error}
+    # A new daily run gets its own bounded retry budget.
+    try:
+        elapsed = datetime.fromisoformat(started).timestamp()-datetime.fromisoformat(previous['last_attempt']).timestamp()
+        recent = previous.get('result') == 'failed' and 0 <= elapsed < 6*3600
+    except (KeyError, TypeError, ValueError):
+        recent = False
+    state['daily_attempt'] = 1 + (previous.get('daily_attempt', 1) if recent else 0)
     if invocation:
         state['invocation_id'] = invocation
     save(status_path, state)
@@ -224,10 +253,12 @@ def send_alert(unit, *, config_path=ALERT_CONFIG, state_path=ALERT_STATE, status
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='广告规则更新与本机状态')
-    parser.add_argument('action', choices=('run', 'verify', 'status', 'finish', 'alert'))
+    parser.add_argument('action', choices=('run', 'verify', 'status', 'finish', 'alert', 'retry-due'))
     parser.add_argument('unit', nargs='?', default='unknown')
     args = parser.parse_args()
     try:
+        if args.action == 'retry-due':
+            raise SystemExit(0 if retry_due(read_status(), time.time()) else 1)
         if args.action == 'status':
             print(json.dumps(read_status(), ensure_ascii=False))
         elif args.action == 'verify':

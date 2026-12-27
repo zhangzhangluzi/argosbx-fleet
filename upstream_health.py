@@ -80,7 +80,7 @@ def memberships(document, sources, instance):
 def source_rows(database, instance):
     if not INSTANCE.fullmatch(instance):
         raise ValueError('invalid instance')
-    document = json.loads(Path(database).read_text())
+    document = database if isinstance(database, dict) else json.loads(Path(database).read_text())
     entries = named_items(document['subs'])
     members = memberships(document, entries, instance)
     if len(members) > MAX_SOURCES:
@@ -152,7 +152,7 @@ def check_body(body):
     return len(nodes)
 
 
-def _attempt(source, opener=None, timeout=TIMEOUT):
+def _attempt(source, opener=None, timeout=TIMEOUT, *, capture=None):
     """Fetch directly, verify TLS and never follow a redirect carrying a private URL."""
     started = time.monotonic()
     result = {'name': source['name'], 'passed': False}
@@ -192,6 +192,8 @@ def _attempt(source, opener=None, timeout=TIMEOUT):
                     pass
         result['body_ms'] = round(1000*(time.monotonic()-opened))
         result['content_sha256'] = hashlib.sha256(body).hexdigest()
+        if capture is not None:
+            capture.append(body)
         result['passed'] = True
     except urllib.error.HTTPError as error:
         try:
@@ -206,16 +208,23 @@ def _attempt(source, opener=None, timeout=TIMEOUT):
     return result
 
 
+def input_id(source):
+    return hashlib.sha256(json.dumps([source['name'],source['url'],source['ua']]).encode()).hexdigest()
+
+
 def check_source(source, opener=None):
+    # Retain only a validated response for the next isolated batch. Never journal the body.
+    capture = source.get('_capture')
+    options = {} if capture is None else {'capture': capture}
     previous = source.get('_budget', TIMEOUT)
-    first = _attempt(source, opener, previous)
+    first = _attempt(source, opener, previous, **options)
     first['attempts'] = 1
     if (first['passed'] or source.get('kind','remote') != 'remote' or
             first.get('error_type') not in ('TimeoutError','ConnectionError','URLError')
             and first.get('http_status') not in (502,503,504)):
         return first
     time.sleep(.5)
-    retry = _attempt(source, opener, min(15,previous+3))
+    retry = _attempt(source, opener, min(15,previous+3), **options)
     retry.update(attempts=2, first_ms=first['elapsed_ms'])
     return retry
 
@@ -267,8 +276,11 @@ def previous_rows(value):
 
 def due(source, before, now, force):
     last = before.get('last_attempt', 0)
+    interval = INTERVAL if before.get('passed') else RETRY_INTERVAL
+    if before.get('http_status') == 404 and not before.get('passed'):
+        interval = min(INTERVAL, RETRY_INTERVAL * (2 ** min(3, max(0, int(before.get('consecutive_failures', 1))-1))))
     return (force or before.get('kind') != source['kind'] or 'last_attempt' not in before
-            or not 0 <= now - last < (INTERVAL if before['passed'] else RETRY_INTERVAL))
+            or not 0 <= now - last < interval)
 
 
 def update_row(source, item, before, now):
@@ -382,7 +394,15 @@ def run(instance, database=DATABASE, state_dir=STATE_DIR, now=None, checker=chec
                 if checker is check_source:
                     pending = [dict(row, _budget=min(12,max(TIMEOUT,2+int(
                         old.get(row['name'],{}).get('elapsed_ms',0)/1000*1.5)))) for row in pending]
+                    for row in pending:
+                        if row['kind']=='remote' and 'external-seven' in row['collections']:
+                            row['_capture'] = []
                 results = list(pool.map(checker, pending))
+            for source, result in zip(pending, results, strict=True):
+                if source.get('_capture') and result.get('passed'):
+                    save(state_dir/('input-'+source['name']+'.json'),
+                         dict(identity=input_id(source),at=now,
+                              body=base64.b64encode(source['_capture'][0]).decode()))
             if [r.get('name') for r in results] != [s['name'] for s in pending]:
                 raise ValueError('source result mismatch')
             refreshed = {s['name']: update_row(s, item, old.get(s['name'], {}), now)
@@ -434,7 +454,7 @@ def main():
     try:
         value = run(args.instance, force=args.force) if args.action == 'run' else summary(args.instance)
         print(json.dumps(value, ensure_ascii=False))
-        return 1 if value.get('status') == 'failed' else 0
+        return 1 if value.get('status') == 'failed' and not value.get('skipped') else 0
     except Exception as error:
         print(json.dumps({'status': 'failed', 'error_type': type(error).__name__}))
         return 1

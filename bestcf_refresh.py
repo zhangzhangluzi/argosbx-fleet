@@ -383,7 +383,7 @@ def variant_counts(body, variant, *, strict=True):
     return {r: len(m) for r, m in uri_members(body, strict=strict).items()}
 
 
-def capture_variants(body, state, token, expected, *, headers_out=None):
+def capture_variants(body, state, token, expected, *, headers_out=None, frozen=None):
     tokens = {
         seven_lkg.COLLECTION: token,
         seven_lkg.POLICY: seven_lkg.share_token(state, 'external-seven-shadowrocket-config', 'file'),
@@ -403,7 +403,10 @@ def capture_variants(body, state, token, expected, *, headers_out=None):
         path, _, target, agent = seven_lkg.VARIANTS[variant]
         metadata = {}
         options = {} if headers_out is None else {'headers_out': metadata}
-        data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path, **options)
+        if frozen is None:
+            data = fetch(tokens[path], target=target, agent=agent, base=ORIGIN + path, **options)
+        else:
+            data, metadata = frozen[variant]
         try:
             # Extra/overlapping entries withhold publication in compare_formats.
             # Do not mark a previously verified snapshot as degraded for that.
@@ -680,7 +683,7 @@ def validate_stash_updates(bodies, original_url, token):
 
 
 def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_config=None, preferred_config=None,
-            original_stash_url=None):
+            original_stash_url=None, freeze=False):
     history = Path(history)
     batch = uuid4().hex
     token = None
@@ -720,7 +723,21 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             started = time.monotonic()
             metadata = {}
             phase = 'substore_clash_fetch'
-            body = fetch(token, headers_out=metadata) if cache is not None else fetch(token)
+            frozen = None
+            cached_sources = []
+            if freeze:
+                import frozen_seven
+                if cache is None or current_region_mode() != 'standard' or not original_stash_url:
+                    raise ValueError('frozen inputs require standard private snapshots')
+                phase = 'freeze_inputs'
+                inputs_file = history.with_name('verified-inputs.json')
+                doc, inputs, input_key = frozen_seven.freeze(database, inputs_file, batch, log)
+                phase = 'isolated_render'
+                frozen = frozen_seven.render(doc)
+                body, metadata = frozen['clash']
+                cached_sources = [name for name, row in inputs.items() if row['cached']]
+            else:
+                body = fetch(token, headers_out=metadata) if cache is not None else fetch(token)
             phase = 'clash_validation'
             _, nodes, groups = profile(body)
             entrances, exits = check_japan(nodes, groups)
@@ -741,7 +758,8 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
             if cache is not None:
                 headers = {'clash': metadata}
                 phase = 'other_formats_fetch'
-                bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers)
+                bodies, tokens = capture_variants(body, database, token, counts, headers_out=headers,
+                                                  **({'frozen': frozen} if freeze else {}))
                 if original_stash_url is not None:
                     phase = 'stash_update_validation'
                     validate_stash_updates(bodies, original_stash_url, token)
@@ -754,9 +772,18 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                         error_type=type(error).__name__, **details)
                 consistent = formats_consistency(comparisons)
                 if consistent is True:
+                    if freeze:
+                        phase = 'recheck_authorization'
+                        frozen_seven.unchanged(state, input_key)
                     phase = 'snapshot_publish'
                     publication_warning = seven_lkg.publish(cache, bodies, tokens, owner, headers=headers, batch=batch)
                     published = True
+                    if freeze:
+                        # A failed comparison or publication cannot promote input data.
+                        save(inputs_file, inputs)
+                        log('seven-frozen-batch', batch=batch, level='warning' if cached_sources else 'info',
+                            cached=cached_sources, fresh=len(inputs)-len(cached_sources),
+                            max_age=max(int(time.time())-item['at'] for item in inputs.values()))
                     if publication_warning:
                         log('seven-region-post-publication-failed', batch=batch, level='warning',
                             error_type=publication_warning)
@@ -805,9 +832,12 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
                     log('seven-region-observation-failed', batch=batch, level='warning',
                         error_type=type(error).__name__)
         delivered = all(row['current_delivery'] for row in delivery.values()) if delivery else None
-        healthy = (not observation_failed and not publication_warning and (cache is None or published)
+        healthy = (not cached_sources and not observation_failed and not publication_warning and (cache is None or published)
                    and (probe_config is None or delivered is True))
+        public_ok = (all(item.get('servable') for key, item in delivery.items() if key.startswith('public'))
+                     if delivery and 'public' in delivery else None)
         log('seven-region-healthy' if healthy else 'seven-region-partial', batch=batch,
+            public_servable=public_ok, inputs_cached=len(cached_sources) if freeze else None,
             level='info' if healthy else 'warning', nodes=len(nodes), regions=counts,
             renderer_complete=rendered, current_delivery=delivered,
             snapshot_variants=len(seven_lkg.VARIANTS) if published else 0, snapshot_published=published)
@@ -816,6 +846,7 @@ def refresh(state=STATE, history=HISTORY, *, cache=None, owner=None, probe_confi
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--freeze', action='store_true')
     parser.add_argument('--prime-lkg', action='store_true', help='prepare the six private fallback formats')
     args = parser.parse_args()
     try:
@@ -824,7 +855,7 @@ if __name__ == '__main__':
         preferred_config = bestcf_source.CONFIG if current_region_mode() == 'legacy' and bestcf_source.CONFIG.is_file() else None
         original = read_config(probe_config).get('original_stash_url') if probe_config else None
         entries, exits = refresh(cache=cache, probe_config=probe_config, preferred_config=preferred_config,
-                                 original_stash_url=original)
+                                 original_stash_url=original, freeze=args.freeze)
         if current_region_mode() != 'legacy':
             print('Aggregate refresh verified:', len(region_names()), 'groups')
         else:

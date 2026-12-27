@@ -30,7 +30,7 @@ for glob in ('root/agsbx/*.json','root/agsbx/*.key','root/agsbx/*.crt','root/ags
              'var/lib/argosbx-ha/s5-*.revoked','var/lib/argosbx-ha/s5-*.hold',
              'etc/sysctl.d/*argo*.conf'):
     paths.update(Path('/').glob(glob))
-for name in ['argo','xr','sb','argosbx-*','fleet-ha-*','fleet-relay-health','apt-daily','caddy-sub','sub-store']:
+for name in ['argo','xr','sb','argosbx-*','fleet-ha-*','fleet-relay-health','apt-daily','logrotate','dpkg-db-backup','caddy-sub','sub-store']:
     for ext in ['.timer','.timer.d/*.conf','.service','.service.d/*.conf']:
         paths.update(Path('/etc/systemd/system').glob(name+ext))
 with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as tar:

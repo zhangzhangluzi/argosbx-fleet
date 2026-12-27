@@ -108,11 +108,19 @@ def validate_snapshot(snapshot):
     return snapshot
 
 
+def download(kind, url, fetcher, *, asset=False):
+    try:
+        return fetcher(url, 'application/octet-stream' if kind != 'chinamax' else 'text/plain', max_bytes=MAX_BYTES)
+    except Exception as error:
+        error.fleet_resource = ('asset-' if asset else 'source-') + kind
+        raise
+
+
 def fetch(node=None, fetcher=ad_rules.get):
     blobs = {}
     meta = {}
     for kind, url in UPSTREAM.items():
-        raw = fetcher(url, 'application/octet-stream' if kind != 'chinamax' else 'text/plain', max_bytes=MAX_BYTES)
+        raw = download(kind, url, fetcher)
         if kind == 'chinamax':
             count = validate_chinamax(raw)
         else:
@@ -146,7 +154,7 @@ def check_assets(config, snapshot):
     validate_snapshot(snapshot)
     for kind in UPSTREAM:
         url = asset_url(config, kind, snapshot)
-        body = ad_rules.get(url, 'application/octet-stream' if kind != 'chinamax' else 'text/plain', max_bytes=MAX_BYTES)
+        body = download(kind, url, ad_rules.get, asset=True)
         if sha(body) != snapshot[kind]['sha256']:
             raise ValueError('已发布的国内规则资产与快照不符：' + kind)
 

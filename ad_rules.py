@@ -104,7 +104,26 @@ def github_rate_limit(error, now=None):
     return {'reason': 'github-rate-limited', 'retry_not_before': max(int(now), math.ceil(until))}
 
 
+def resource_name(url):
+    # Never put signed URLs or paths into the journal.
+    if url.startswith(FILE + '.list?'):
+        return 'ad-list'
+    if url.startswith(FILE + '.mrs?'):
+        return 'ad-mrs'
+    if url == REPOSITORY + '/commits/meta':
+        return 'ad-revision'
+    return 'resource'
+
+
 def get(url, accept, max_bytes=MAX_BYTES):
+    try:
+        return _download(url, accept, max_bytes)
+    except Exception as error:
+        error.fleet_resource = resource_name(url)
+        raise
+
+
+def _download(url, accept, max_bytes):
     request = urllib.request.Request(url, headers={'Accept': accept, 'User-Agent': 'argosbx-fleet-rules'})
     for attempt in range(3):
         try:

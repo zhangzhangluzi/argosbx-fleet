@@ -61,6 +61,13 @@ def metrics():
         conn.close()
 
 
+def cpu_alert(steal, previous):
+    # A short host stall disappears into a five-minute mean.
+    if steal is None:
+        return False
+    return steal >= 30 or (steal >= 15 and (previous or 0) >= 15)
+
+
 def observe(path=STATE):
     with lock(path.with_suffix('.lock')):
         try:
@@ -87,8 +94,9 @@ def observe(path=STATE):
         for name in ('registrations', 'errors'):
             row[name] = (current[name] - before[name] if same and name in before
                          and current.get(name, -1) >= before[name] else None)
-        row['level'] = 'info' if row['connections'] == 4 and not row['registrations'] else 'warning'
-        save(path, dict(minute=minute, resource=state, connector=current))
+        row['steal_warning'] = cpu_alert(row['steal'], last.get('steal') if prior else None)
+        row['level'] = 'warning' if (row['connections'] != 4 or row['registrations'] or row['steal_warning']) else 'info'
+        save(path, dict(minute=minute, resource=state, connector=current, steal=row['steal']))
         return row
 
 
@@ -118,12 +126,17 @@ def timeline(hours):
                 continue
             if unit == units[0] and data.get('event') == 'fleet-minute':
                 rows.setdefault(data['minute'], {}).update({k:data.get(k) for k in (
-                    'steal','cpu_psi','memory_psi','connections','registrations','errors')})
+                    'steal','cpu_psi','memory_psi','connections','registrations','errors','steal_warning')})
             elif unit == units[1] and 'probes' in data:
                 for kind in ('public','backend'):
                     status = data['probes'][kind]['us']
                     rows.setdefault(minute, {})['direct_'+kind] = status if status in (
                         'ok','timeout','network','server_error','unconfirmed') else 'other'
+            elif unit == units[2] and data.get('event') == 'subscription-health-batch':
+                rows.setdefault(minute, {})['delivery'] = data.get('delivery', 'unknown')
+            elif unit == units[2] and data.get('stage') == 'static_fallback':
+                bucket = rows.setdefault(minute, {})
+                bucket['fallback_reads'] = bucket.get('fallback_reads', 0) + 1
             elif unit == units[2] and data.get('passed') is False:
                 bucket = rows.setdefault(minute,{})
                 bucket['download_errors'] = bucket.get('download_errors',0) + 1

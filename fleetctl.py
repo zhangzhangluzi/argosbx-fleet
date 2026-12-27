@@ -513,14 +513,15 @@ def _retain_backup(tmp_path, out_dir, requested, eligible, keep):
 
 
 def create_backup(config, config_path, backup_file=None, passphrase_file=None, keep=5, *, extra_files=None):
+    if not backup_file:
+        raise ValueError('Automatic backup disabled. Supply an explicit --backup-file for manual export.')
     import tempfile
     key = resolve_passphrase_file(config, passphrase_file)
     coord = config['coordinator']
     remote_gz = _transfer_backup(config)
     out_dir = STATE / 'backups'
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    requested = Path(backup_file).expanduser() if backup_file else None
-    parent = requested.parent if requested is not None else out_dir
+    requested = Path(backup_file).expanduser()
+    parent = requested.parent
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     inv_path = Path(config_path or os.environ.get('ARGOSBX_SERVERS_FILE', DEFAULT)).expanduser().resolve()
     with tempfile.NamedTemporaryFile(mode='wb', delete=True) as plain, \
@@ -567,6 +568,8 @@ def main():
         result = verify_backup(a.backup_file, a.passphrase_file)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result['verified'] else 2
+    if a.command=='backup' and not a.backup_file:
+        p.error('Automatic backup disabled. Supply --backup-file for an explicit export.')
     config=read(a.config)
     if a.command=='backup':
         print(json.dumps(create_backup(config,a.config,a.backup_file,a.passphrase_file),ensure_ascii=False));return 0

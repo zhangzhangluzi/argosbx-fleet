@@ -280,7 +280,7 @@ def main():
     import fleet
     import time
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=('setup','setup-extra','prepare','publish','rollback','check'))
+    parser.add_argument('action',choices=('setup','setup-extra','prepare','publish','recover','check'))
     parser.add_argument('--inventory',required=True)
     parser.add_argument('--proof',type=Path)
     parser.add_argument('--validator',type=Path)
@@ -308,8 +308,8 @@ def main():
             v=rpc(d,side,'install',upstreams=src,sync=sync)
             print(side,'installed' if v['created'] else 'already installed')
         return
-    if args.action=='rollback':
-        print(rpc(d,'us','rollback'))
+    if args.action=='recover':
+        print(rpc(d,'us','recover'))
         return
     if not args.proof:
         parser.error('provide a private --proof path')

@@ -24,12 +24,23 @@ def run(*args,data=None,timeout=25):
 
 
 def put(path,body,mode=0o600,web=False):
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-        f.write(body if isinstance(body,bytes) else body.encode())
-        if web:
-            os.fchown(f.fileno(),0,grp.getgrnam('caddy-sub').gr_gid)
-        os.fchmod(f.fileno(),mode)
-    os.replace(f.name,path)
+    f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with f:
+            f.write(body if isinstance(body, bytes) else body.encode())
+            if web:
+                os.fchown(f.fileno(), 0, grp.getgrnam('caddy-sub').gr_gid)
+            os.fchmod(f.fileno(), mode)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 def sources(meta):
@@ -137,7 +148,6 @@ handle @t1_ws {{
     inc=MAIN.parent/'minos-t1.caddy'
     prev=CONF.read_bytes()
     require(MAIN.read_text().count('import '+str(CONF))==1)
-    put(ROOT/'before.caddy',prev)
     old=cid()
     put(inc,snippet,0o640,True)
     try:
@@ -371,6 +381,7 @@ FORMATS=('clash.yaml','stash.yaml','shadowrocket.txt')
 def read_docs(root):
     require(root.is_dir() and not root.is_symlink())
     require({p.name for p in root.iterdir()}==set(FORMATS))
+    require(all(not (root/n).is_symlink() and (root/n).is_file() for n in FORMATS))
     return {n:(root/n).read_text() for n in FORMATS}
 
 
@@ -414,23 +425,80 @@ def switch_snapshot(stage_dir, entry, docs, marker, new_marker):
         raise
 
 
+def finish_collection(entry, verified=None):
+    """Reconcile a torn exchange under both publication locks, using only file hashes."""
+    import re
+    journal = ROOT/'collection.pending.json'
+    marker = ROOT/'live.json'
+    if not os.path.lexists(journal):
+        return False
+    require(not journal.is_symlink() and not marker.is_symlink())
+    tx = json.loads(journal.read_bytes())
+    require(re.fullmatch(r'\.publish-[0-9a-f]{24}', tx['stage']))
+    dest = ROOT/tx['stage']
+    require(not dest.is_symlink() and dest.resolve() != COL.resolve())
+    for hashes in (tx['old'], tx['new']):
+        require(set(hashes) == set(FORMATS))
+        require(all(re.fullmatch('[0-9a-f]{64}', h) for h in hashes.values()))
+    require(tx['old'] != tx['new'])
+    docs = read_docs(COL)
+    active = hash_docs(docs)
+    require(active in (tx['old'], tx['new']))
+    other = tx['new'] if active == tx['old'] else tx['old']
+    files = list(dest.iterdir()) if dest.exists() else []
+    for f in files:
+        require(f.name in FORMATS and not f.is_symlink() and f.is_file())
+        require(hashlib.sha256(f.read_bytes()).hexdigest() == other[f.name])
+    if marker.exists():
+        require(json.loads(marker.read_bytes())['active'] in (tx['old'], tx['new']))
+    # No cleanup until the original URL has served the current three formats.
+    if active != verified:
+        local_verify(entry, docs)
+    if active == tx['new'] or marker.exists():
+        put(marker, json.dumps({'active': active}))
+    for f in files:
+        f.unlink()
+    if dest.exists():
+        dest.rmdir()
+    journal.unlink()
+    return True
+
+
+def publish_collection(entry, old, docs):
+    marker = ROOT/'live.json'
+    journal = ROOT/'collection.pending.json'
+    require(not os.path.lexists(journal) and not marker.is_symlink())
+    dest = ROOT/('.publish-' + secrets.token_hex(12))
+    require(not os.path.lexists(dest))
+    tx = {'stage': dest.name, 'old': hash_docs(old), 'new': hash_docs(docs)}
+    put(journal, json.dumps(tx))
+    verified = None
+    try:
+        dest.mkdir(mode=0o700)
+        os.chown(dest, 0, grp.getgrnam('caddy-sub').gr_gid)
+        dest.chmod(0o750)
+        for name in FORMATS:
+            put(dest/name, docs[name], 0o640, True)
+        require(read_docs(dest) == docs and read_docs(COL) == old)
+        switch_snapshot(dest, entry, docs, marker, {'active': tx['new']})
+        verified = tx['new']
+    finally:
+        # A failed reverse exchange, unexpected file or unavailable service
+        # leaves the transaction for the next locked recovery attempt.
+        finish_collection(entry, verified)
+
+
 def publish(req):
     global stage
     stage='preflight original collection'
     meta=req['meta']
     _,ws,entry=sources(meta)
+    recovered = finish_collection(entry)
+    if req['action'] == 'recover':
+        return {'recovered': recovered}
     old=read_docs(COL)
     local_verify(entry,old)
     marker=ROOT/'live.json'
-    if req['action']=='rollback':
-        state=json.loads(marker.read_text())
-        require(hash_docs(old)==state['active'])
-        prev=ROOT/state['previous']
-        require(prev.parent==ROOT and prev.name.startswith('snapshot-'))
-        docs=read_docs(prev)
-        require(hash_docs(docs)==state['previous_hash'])
-        switch_snapshot(prev,entry,docs,marker,state.get('parent'))
-        return {'restored':True}
     entries=req['entries']
     require(endpoints(meta)==entries['us'])
     require(hashlib.sha256(json.dumps(entries,sort_keys=True).encode()).hexdigest()==req['proof']['hash'])
@@ -450,15 +518,7 @@ def publish(req):
     if docs==old:
         return {'updated':False}
     stage='atomic collection publication'
-    dest=Path(tempfile.mkdtemp(prefix='snapshot-',dir=ROOT))
-    os.chown(dest,0,grp.getgrnam('caddy-sub').gr_gid)
-    dest.chmod(0o750)
-    for name,body in docs.items():
-        put(dest/name,body,0o640,True)
-    require(read_docs(dest)==docs)
-    state={'previous':dest.name,'active':hash_docs(docs),'previous_hash':hash_docs(old),
-           'parent':json.loads(marker.read_text()) if marker.exists() else None}
-    switch_snapshot(dest,entry,docs,marker,state)
+    publish_collection(entry,old,docs)
     return {'updated':True,'nodes':6*len(entries['us']),'groups':1+len(entries['us']),'interval':1800}
 
 
@@ -470,7 +530,7 @@ def execute(req):
     with open('/etc/argosbx-fleet/agent.lock','a') as f, open(MAIN.parent/'.subscription-deploy.lock','a') as g:
         for lock in (f,g):
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if action in ('publish','rollback'):
+        if action in ('publish','recover'):
             return publish(req)
         if action=='install-extra':
             return install_extra(meta,req['upstreams'],req['sync'])

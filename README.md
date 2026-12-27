@@ -26,18 +26,24 @@ flowchart LR
 从 GitHub Release 下载版本包和 SHA256SUMS，先校验再安装。[下载维护包](https://github.com/zhangzhangluzi/argosbx-fleet/releases/latest)
 ```sh
 sha256sum -c SHA256SUMS &&
-  tar -xzf argosbx-fleet-v1.2.81.tar.gz install.py &&
-  python3 install.py argosbx-fleet-v1.2.81.tar.gz --sha256 "$(cut -d ' ' -f1 SHA256SUMS)"
+  tar -xzf argosbx-fleet-v1.2.110.tar.gz install.py &&
+  python3 install.py argosbx-fleet-v1.2.110.tar.gz --sha256 "$(cut -d ' ' -f1 SHA256SUMS)"
 ```
 安装到 `/opt/argosbx-fleet/<版本>`，原子更新 `current` 符号链接。同一版本内容不可覆盖。升级使用相同命令；数据与凭据不在发布包内。
+## v1.2.110 默认不留回退包
+- 维护包切换后核对旧版本的清单和占用情况。只清理安装器记录的、未经修改且空闲的前版目录。安装结果中 retired 列出已清理版本，deferred 表示需核对。进程仍在使用的目录可等进程自然退出后再运行同一安装命令。安装器不删除用户提供的源归档。
+- 发布忽略旧 managed-backup.enabled。旧定时命令（包括 --force）会返回 disabled，不读取私有资料或写入镜像。旧机器仍需停用指向旧代码的调度器。手工使用 fleetctl.py backup 需明确指定 --backup-file。历史校验和恢复接口继续支持旧包。
+- S5 发布只保留 active 摘要。中断后可运行 minos_dual.py recover，见 [S5 发布说明](MINOS.md)。在线交付、授权账本、未完成事务以及日本接管所需的实时快照继续保留。清理后无法直接还原已完成发布的上一版内容。
+- 仅在已安装受管 CLI 更新器的服务器运行 `python3 -B cli_retention.py` 检查。用 `python3 -B cli_retention.py --apply` 幂等应用同一策略，完成更新或恢复后清理临时链接。更新锁冲突、事务未完成、当前程序摘要不符或更新器结构未知时停止。无需重启代理或 CLI。普通安装不接管第三方服务。
+
 ## v1.2.81 升级现有订阅服务
-先备份私有配置并验证备份。维护包只切换代码，内核、服务文件和 Caddy 配置需分别核实。只在已有订阅服务的主机操作。
+先核对现用配置及在线接管状态。维护包只切换代码，内核、服务文件和 Caddy 配置需分别核实。只在已有订阅服务的主机操作。
 
 1. 对照统一 URI、各国家 URI、三个 YAML 地区组和 Shadowrocket 策略。按来源将所有节点前缀写入原有私有 subscription-health.json 的 minimum_by_prefix，country_prefixes 中每个小写国家代码映射到该国前缀列表。两处前缀必须完全对应，同一国家可以有多个来源。根据需要用 country_labels 指定地区显示名。仅在协调机可选填 original_stash_url，使用现有私有 HTTPS 原下载入口，保留 target=Stash。配置限 root 读。生产按已有 jp,us,tw 三个国家运行，变更国家范围时须同步更新清单、unit、校验和恢复矩阵。
 2. 安装新维护包后核对 systemd 服务定义，更新已有 argosbx-bestcf-refresh.service 的超时并执行 systemctl daemon-reload。无需重启代理。先运行 argosbx-subscription-health.service，确认源、原始下载入口和各格式匹配。75 秒总预算，失败后 5 分钟可重试，成功后 30 分钟可复测，实际调度仍依赖已有导出定时器。
-3. 确认 /srv/argosbx/sub-lkg/active 已有完整一代，并检查 unified_lkg.status()。Caddy 用户应属于 caddy-sub。原配置备份后使用 country_routes.py lkg-stage 热加载。回读授权路径、检查原有七地区静态标记，在隔离环境测试故障和超龄拒绝，然后执行 lkg-finish。验收失败先 lkg-recover 再回退维护包和私有配置。统一兜底按 100 秒时槽生效，不超过 2 小时。生产以 active 为准，过渡期旧平铺文件不参与新版路由。
+3. 确认 /srv/argosbx/sub-lkg/active 已有完整一代，并检查 unified_lkg.status()。Caddy 用户应属于 caddy-sub。确认发布锁和待恢复事务后使用 country_routes.py lkg-stage 热加载。回读授权路径、检查原有七地区静态标记，在隔离环境测试故障和超龄拒绝，然后执行 lkg-finish。验收失败先 lkg-recover 再回退维护包和私有配置。统一兜底按 100 秒时槽生效，不超过 2 小时。生产以 active 为准，过渡期旧平铺文件不参与新版路由。
 4. 分开看首试、恢复和最终成功。七地区日志中的 renderer_complete、snapshot_published、current_delivery 表示源格式完成、已发布、当前请求命中与本次内容相符的快照。没有新一代时旧代只在原有效期内可用。设备侧和服务器侧的延迟应分开统计。
-5. 使用 fleetctl.py backup 和 verify-backup 保留受保护的协调机配置、健康快照、规则文件和服务覆盖配置。旧包缺少经认证的文件清单时只作结构检查。密钥另行保管。核对 coverage 后在私有临时目录恢复已验证包中的 remote/srv/argosbx 子树，执行 python3 recovery_drill.py 该目录。演练使用独立临时授权，检查撤销、损坏、缺库和过期。两条动态广告域名集需要另外核对。演练不提供实时授权同步或自动接管，恢复时必须从可信的最新授权库重新确认撤销状态和原始有效期，不能使用备份内旧授权直接对公网开放。
+5. 已有归档可以用 fleetctl.py verify-backup 验证。旧包缺少经认证的文件清单时只作结构检查。密钥另行保管。核对 coverage 后在私有临时目录恢复已验证包中的 remote/srv/argosbx 子树，执行 python3 recovery_drill.py 该目录。演练使用独立临时授权，检查撤销、损坏、缺库和过期。两条动态广告域名集需要另外核对。演练不提供实时授权同步或自动接管，恢复时必须从可信的最新授权库重新确认撤销状态和原始有效期，不能使用备份内旧授权直接对公网开放。
 ## 配置入口
 复制 `templates/servers.example.json` 到私有路径，设置权限 0600；通过 `ARGOSBX_SERVERS_FILE` 指定。`ARGOSBX_WORKSPACE` 用于解析相对 SSH 路径；`ARGOSBX_STATE` 为计划和恢复日志目录。设置 `coordinator` 为运行 Sub-Store 的服务器 ID，使用该机原生 `flock` 排除跨工作站同时发布。每次 Sub-Store 请求前后检查锁连接；检测到连接断开就停止写入并保留恢复日志。它不提供服务端数据库 fencing，已在途的请求仍须回读确认。
 
@@ -372,7 +378,7 @@ Clash 的 HTTP 国内域名 MRS 需要 8 MiB 的 Zstandard 窗口。仅检查下
 v3 使用独立随机盐和 PBKDF2-HMAC-SHA256 派生密文认证密钥，对版本头、盐和完整 OpenSSL 密文计算 HMAC-SHA256，认证通过后再解密。内部文件清单按版本校验，剥离外层不能作为 v2 通过。新旧读取器路径都要求单个完整 gzip 流，拒绝截断、尾随数据和校验错误。v2 仅有内部清单认证，旧版无清单备份只能检查结构。无需改写已有备份。
 
 ### v1.2.94 双机恢复和订阅检查
-在配置 US 协调机与 JP 接管机的管理端设置 ARGOSBX_SERVERS_FILE，使用同目录的私有 backup-passphrase。运行 `python managed_backup.py --force` 立即创建并演练，强制备份保留已有密文。定时任务每小时检查配置摘要，同一天配置未变才跳过，配置发生变化后重新备份，每周首次执行隔离恢复。备份记录旧日本自建、六地区或日本Ⅱ线路模式，并核对两机标记，旧格式备份继续按原模式验证。管理端须开机且可以 SSH 到两机。自动轮换只处理 managed 命名的密文，保留最近 7 个成功日期及 4 个有备份的自然周。两机 /var/backups/fleet-managed 接收密文，管理端 backups/managed.json 记录结果。创建同目录 managed-backup.enabled 后，servers.py publish 在写入前强制备份，出错停止。请另行离线保管解密口令和管理私钥。
+历史归档的校验与恢复演练仍可单独执行。自 v1.2.110 起，旧标记和 --force 不再开启备份。仅当明确需要恢复副本时，单次传入 managed_backup.py --allow-backup 才会采集、演练并镜像，显式授权仅在该进程生效。
 恢复先用 fleetctl 验证 v3 完整性，在隔离目录读取 remote/nodes/{us,jp}。按原权限恢复 SSH 公钥和配置、证书与协议文件、隧道凭据及 systemd 配置，再核对原版程序和监听，恢复订阅和快照。不要覆盖较新的撤销账本或直接启用旧授权。恢复演练覆盖订阅与 TLS，节点材料检查文件和 JSON，不能替代空机启动实测。
 日本运行 delivery_drill.py，从标准输入读含 collection、policy、ads 的私有 JSON，按实时账本验证 7 个统一和国家入口、6 个七地区入口及 6 个规则资源，再模拟拒绝。无 DNS 写入。Stash 和 Shadowrocket 保持原地址，通过接管快照提供规则，仍受快照时限和授权约束。
 星空组网使用 starvpn.cn 后缀、国内解析及 5 条已解析中转 IPv4 单地址规则。发布时复核 free.sh.starvpn.cn 的 A 记录，移除已失效的单地址。192.168.188.0/24 由 LAN /16 直连覆盖，Clash 额外排除 TUN 路由。

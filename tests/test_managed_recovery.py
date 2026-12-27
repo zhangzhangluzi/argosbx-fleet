@@ -45,7 +45,7 @@ class ManagedTests(unittest.TestCase):
                   patch.object(m, 'live_fingerprint', return_value='old'),
                   patch.object(m, 'verify_replicas', return_value=[]) as verify,
                   patch.object(m.fleetctl, 'create_backup') as create):
-                self.assertEqual(m.run({}, inventory), 'already verified')
+                self.assertEqual(m.run({}, inventory, allow_backup=True), 'already verified')
                 verify.assert_called_once()
                 create.assert_not_called()
             with (patch.object(m, 'verified_today', return_value=True),
@@ -53,7 +53,7 @@ class ManagedTests(unittest.TestCase):
                   patch.object(m, 'material', return_value={}),
                   patch.object(m.fleetctl, 'create_backup', side_effect=RuntimeError('new backup attempted'))):
                 with self.assertRaisesRegex(RuntimeError, 'new backup attempted'):
-                    m.run({}, inventory)
+                    m.run({}, inventory, allow_backup=True)
 
     def test_rotation(self):
         names = [f'managed-{dt.date(2026,12,18)-dt.timedelta(days=i):%Y%m%d}-010101-12345678.enc'

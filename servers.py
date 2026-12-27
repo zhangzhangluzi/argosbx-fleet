@@ -769,10 +769,7 @@ def main():
             elif args.command=='generate':result={'生成成功':True,'文件':str(STATE/'substore-payload.json'),'订阅源数量':len(generate(config)['subscriptions'])}
             elif args.command=='plan':result=summarize(prepare(config))
             elif args.command=='publish':
-                inventory = Path(os.environ.get('ARGOSBX_SERVERS_FILE', DEFAULT)).expanduser().resolve()
-                if inventory.with_name('managed-backup.enabled').is_file():
-                    import managed_backup
-                    managed_backup.run(config, inventory, force=True)
+                # The historical marker must never opt a new deployment into archival.
                 result=publish(config)
             else:result=[publication.recover(p,config,get,request,digest) for p in [JOURNAL,STAGING]]
         if args.command=='publish':

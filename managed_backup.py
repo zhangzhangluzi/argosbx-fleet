@@ -192,7 +192,10 @@ def verify_replicas(config, root, previous):
     return repaired
 
 
-def run(config, inventory, *, force=False):
+def run(config, inventory, *, force=False, allow_backup=False):
+    # Old timers (including --force) must not recreate local or mirrored copies.
+    if allow_backup is not True:
+        return {'status': 'disabled', 'mirrors': 0}
     inventory=Path(inventory).resolve()
     key=inventory.parent/'backup-passphrase'
     root=inventory.parent/'backups'
@@ -254,10 +257,23 @@ def verified_today(inventory):
         return False
 
 
-if __name__=='__main__':
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--force', action='store_true')
+    parser.add_argument('--allow-backup', action='store_true',
+                        help='Explicitly create and mirror an archive for this invocation')
+    args = parser.parse_args(argv)
+    if not args.allow_backup:
+        print(json.dumps({'status': 'disabled', 'mirrors': 0}))
+        return
+    with lease.coordinator(config := fleet.read()):
+        print(json.dumps(run(config, fleet.DEFAULT, force=args.force, allow_backup=True)), flush=True)
+
+
+if __name__ == '__main__':
     try:
-        with lease.coordinator(config:=fleet.read()):
-            print(json.dumps(run(config,fleet.DEFAULT,force='--force' in sys.argv)),flush=True)
+        main()
     except Exception as error:
-        print('Fleet backup failed:',type(error).__name__,flush=True)
+        print('Fleet backup failed:', type(error).__name__, flush=True)
         raise SystemExit(1)

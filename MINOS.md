@@ -59,10 +59,11 @@ python3 minos_dual.py check --inventory /private/servers.json --kernel /private/
 python3 minos_dual.py prepare --inventory /private/servers.json --proof /private/new-check.json --validator /private/verify
 python3 minos_dual.py publish --inventory /private/servers.json --proof /private/new-check.json --validator /private/verify
 ```
-美国服务器对三种返回文件做一次目录交换，使用原地址。若本机 TLS 回读失败，自动恢复。上一个版本的文件位于美国机 /etc/argosbx-t1 中，由 live.json 指向。手动恢复仅撤回订阅内容，不停用代理。回退后已下载的客户端需要刷新。
+美国机原子交换三种格式，使用原订阅地址做 TLS 回读。回读失败时撤销本次写入。成功后仅保存 live.json 的 active 校验值，并删除临时目录。v1.2.110 不提供已完成发布的手动回退。发布中断后，下一次发布会核对未完成事务，也可单独执行以下命令。
 ```sh
-python3 minos_dual.py rollback --inventory /private/servers.json
+python3 minos_dual.py recover --inventory /private/servers.json
 ```
+只有当前正文、待清理文件和原链接回读均符合发布记录才会收尾。出现外部修改或服务不可用时保留现场，排除异常后重新执行。不会删除日本接管快照。
 更新后原有按名称保存的选择可能重置，首次刷新核对 Minos 组。URL 测试仅衡量探测站点响应，无法保证第三方的后续出口分配。
 
 ### T1 国内外共用 DNS 与远控
@@ -74,7 +75,7 @@ Clash 中远控进程匹配优先于普通 UDP 拒绝规则，不全局放行 ST
 ## T1 新增 8 组独立服务（2026-12-24）
 原 LABELS、原 8 个 WS 单元、argosbx-t1、Caddy 和原订阅令牌保持不变。新增 EXTRA 为 T1-1、4、8、9、10、12、14、17，按此顺序追加。美日各自的 argosbx-t1-extra.service 独立承载 TCP 2453 REAL、2454 AT、2455 VMess WS TLS。WS 直接终止 TLS。独立目录 /etc/argosbx-t1-extra、/usr/local/lib/argosbx-t1-extra 和 /run/argosbx-t1-extra。argosbx-t1-extra-cert.timer 负责核对证书。私有身份和配置须单独保护。原美国单条管理命令不管理 EXTRA。
 新装时使用 minos_dual.py setup-extra --inventory … 并按提示隐藏输入八个 URI。已安装时仅接受相同配置。双端都安装后，原 check、prepare、publish 流程自动识别 16 组。组数或成员不一致会拒绝。发布前对照预期出口、原 48 路及原设置，要求 16 个不同出口。Clash、Stash 为 1 个手选组及 16 个自动组，Shadowrocket 为 96 条 URI。使用旧版生成器可能覆盖扩容结果，维护时使用此版本。
-rollback 仅切回美国机上一版订阅快照，客户端需要重新刷新。回退订阅不会停掉独立服务或撤销已下载的身份。若撤销新增服务，先检查已恢复原快照及当前使用情况，仅处理 extra 单元、独立目录和带 extra 标记的新增端口。不要停用原 T1 或 Caddy。
+处理发布事务不会停掉独立服务或撤销已下载的身份。若撤销新增服务，先检查已恢复原快照及当前使用情况，仅处理 extra 单元、独立目录和带 extra 标记的新增端口。不要停用原 T1 或 Caddy。
 
 ### T1 论文站目标解析（2026-12-26）
 美日两个批次均在 UDP 拒绝之后、私有地址拒绝之前，按本单元的认证名精确匹配 pubmed.ncbi.nlm.nih.gov 与 pmc.ncbi.nlm.nih.gov。目标仍为域名时，使用 gateway-dns 执行 resolve / ipv4_only。SOCKS5 网关解析和目标站解析分别配置。此规则不覆盖整个 ncbi.nlm.nih.gov 后缀，不改客户端 DNS、TLS、选组或出站。共享服务由 minos_dual.py 的 server_config 生成。美国原批次的 8 个独立 WS 单元由 minos.py 的 inbound 生成，T1-61 的认证名为 us-01。

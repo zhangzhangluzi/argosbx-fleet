@@ -50,7 +50,7 @@ FILES += ['ha/90-sub-store-guard.conf',
           'ha_watch.py', 'relay_health.py', 'xray_transition.py', 'maintenance107.py',
           'ha/fleet-relay-health.timer','ha/fleet-relay-health.service']
 
-FILES += ['maintenance109.py', 'frozen_seven.py']
+FILES += ['maintenance109.py', 'frozen_seven.py', 'cli_retention.py']
 
 
 def package(destination):
